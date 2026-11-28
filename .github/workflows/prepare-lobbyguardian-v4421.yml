@@ -15,48 +15,75 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: main
+          token: ${{ secrets.FUSIONCORE_PAT }}
 
-      - name: Inject v4.4.21 source patch into the existing build workflow
+      - name: Inject v4.4.21 source patch
         shell: bash
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          import json
+          plugin = Path("LobbyGuardian/Plugin")
 
-          path = Path(".github/workflows/lobbyguardian-v4420-online-host-controls.yml")
-          text = path.read_text(encoding="utf8")
-          anchor = "base_line="
-          assert text.count(anchor) == 1, ("workflow injection anchor", text.count(anchor))
+          p = plugin / "PracticeExtras.cs"
+          s = p.read_text(encoding="utf8")
+          gate = '        if(!Practice()&&!(a=="extra-click-tp"&&PrivatePractice())){Report("This action requires FreePlay or, for Click TP, an online match you host.");return;}\n'
+          assert s.count(gate) == 1, ("Click TP gate", s.count(gate))
+          s = s.replace(gate, '        if(!Practice()){Report("This action is available in FreePlay only.");return;}\n', 1)
+          start = s.index('        if(a=="extra-click-tp"){')
+          end = s.index('        if(a=="extra-teleport"){', start)
+          s = s[:start] + s[end:]
+          p.write_text(s, encoding="utf8")
 
-          repair_code = "from pathlib import Path\nplugin = Path(\"LobbyGuardian/Plugin\")\n\n# Remove the click-to-teleport command and its camera/touch processing.\np = plugin / \"PracticeExtras.cs\"\ns = p.read_text(encoding=\"utf8\")\ngate = '        if(!Practice()&&!(a==\"extra-click-tp\"&&PrivatePractice())){Report(\"This action requires FreePlay or, for Click TP, an online match you host.\");return;}\\n'\nassert s.count(gate) == 1, (\"Click TP gate\", s.count(gate))\ns = s.replace(gate, '        if(!Practice()){Report(\"This action is available in FreePlay only.\");return;}\\n', 1)\nstart = s.index('        if(a==\"extra-click-tp\"){')\nend = s.index('        if(a==\"extra-teleport\"){', start)\ns = s[:start] + s[end:]\np.write_text(s, encoding=\"utf8\")\n\n# Remove the full-screen touch-capture overlay and its menu item.\nui = Path(\"fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianOverlay.java\")\nj = ui.read_text(encoding=\"utf8\")\nstart = j.index(\"    // One-shot touch capture. No frame polling or persistent overlay when idle.\")\nend = j.index(\"    private static void extraPlayer(Activity a,String type){\", start)\nj = j[:start] + j[end:]\nbutton = '            actionButton(activity,utility,\"Click TP (Online Host / FreePlay)\",v->new AlertDialog.Builder(activity).setTitle(\"Click TP\").setMessage(\"Online match host or FreePlay. Tap once to choose a destination. Native movement may be rejected.\").setPositiveButton(\"Continue\",(d,w)->{dialog.dismiss();new android.os.Handler(android.os.Looper.getMainLooper()).post(()->armPracticeClickTp(activity));}).setNegativeButton(\"Cancel\",null).show());\\n'\nassert j.count(button) == 1, (\"Click TP menu button\", j.count(button))\nj = j.replace(button, \"\", 1)\nassert j.count('version.setText(\"v4.4.20\");') == 1\nj = j.replace('version.setText(\"v4.4.20\");', 'version.setText(\"v4.4.21\");', 1)\nui.write_text(j, encoding=\"utf8\")\n\n# Reduce repeated Unity-thread work without changing feature logic.\nclient = plugin / \"ClientFeatures.cs\"\ncs = client.read_text(encoding=\"utf8\")\nold = \"_nextTick = now.AddMilliseconds(200);\"\nassert cs.count(old) == 1, (\"ClientFeatures tick interval\", cs.count(old))\nclient.write_text(cs.replace(old, \"_nextTick = now.AddMilliseconds(300);\", 1), encoding=\"utf8\")\n\nutility = plugin / \"UtilityFull.cs\"\nus = utility.read_text(encoding=\"utf8\")\nold = \"_next=now.AddMilliseconds(180);\"\nassert us.count(old) == 1, (\"UtilityFull tick interval\", us.count(old))\nutility.write_text(us.replace(old, \"_next=now.AddMilliseconds(300);\", 1), encoding=\"utf8\")\n\n# Fail the build if any Click TP entry point remains.\nassert \"extra-click-tp\" not in p.read_text(encoding=\"utf8\")\nfinal_ui = ui.read_text(encoding=\"utf8\")\nassert \"armPracticeClickTp\" not in final_ui\nassert \"Click TP\" not in final_ui\nassert 'version.setText(\"v4.4.21\");' in final_ui\nprint(\"v4.4.21 source patch verified: Click TP removed; player-list teleport retained; tick intervals throttled.\")\n\n"
-          injection = "repair += " + repr(repair_code) + "\n"
-          text = text.replace(anchor, injection + anchor, 1)
-          path.write_text(text, encoding="utf8")
-          print("Injected v4.4.21 patch into existing workflow.")
+          ui = Path("fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianOverlay.java")
+          j = ui.read_text(encoding="utf8")
+          start = j.index("    // One-shot touch capture. No frame polling or persistent overlay when idle.")
+          end = j.index("    private static void extraPlayer(Activity a,String type){", start)
+          j = j[:start] + j[end:]
+          button = '            actionButton(activity,utility,"Click TP (Online Host / FreePlay)",v->new AlertDialog.Builder(activity).setTitle("Click TP").setMessage("Online match host or FreePlay. Tap once to choose a destination. Native movement may be rejected.").setPositiveButton("Continue",(d,w)->{dialog.dismiss();new android.os.Handler(android.os.Looper.getMainLooper()).post(()->armPracticeClickTp(activity));}).setNegativeButton("Cancel",null).show());\n'
+          assert j.count(button) == 1, ("Click TP menu button", j.count(button))
+          j = j.replace(button, "", 1)
+          assert j.count('version.setText("v4.4.20");') == 1
+          j = j.replace('version.setText("v4.4.20");', 'version.setText("v4.4.21");', 1)
+          ui.write_text(j, encoding="utf8")
+
+          client = plugin / "ClientFeatures.cs"
+          cs = client.read_text(encoding="utf8")
+          old = "_nextTick = now.AddMilliseconds(200);"
+          assert cs.count(old) == 1, ("ClientFeatures tick interval", cs.count(old))
+          client.write_text(cs.replace(old, "_nextTick = now.AddMilliseconds(300);", 1), encoding="utf8")
+
+          utility = plugin / "UtilityFull.cs"
+          us = utility.read_text(encoding="utf8")
+          old = "_next=now.AddMilliseconds(180);"
+          assert us.count(old) == 1, ("UtilityFull tick interval", us.count(old))
+          utility.write_text(us.replace(old, "_next=now.AddMilliseconds(300);", 1), encoding="utf8")
+
+          assert "extra-click-tp" not in p.read_text(encoding="utf8")
+          final_ui = ui.read_text(encoding="utf8")
+          assert "armPracticeClickTp" not in final_ui
+          assert "Click TP" not in final_ui
+          assert 'version.setText("v4.4.21");' in final_ui
+          print("Patch verified: Click TP removed; player-list teleport retained; polling intervals reduced.")
           PY
+          git diff --check
 
-      - name: Commit workflow patch
+      - name: Commit source patch and dispatch Android build
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .github/workflows/lobbyguardian-v4420-online-host-controls.yml
-          if git diff --cached --quiet; then echo "No changes to commit"; exit 1; fi
-          git commit -m "Prepare LobbyGuardian v4.4.21 stability build"
-          git push
-
-      - name: Dispatch v4.4.21 Android build
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.FUSIONCORE_PAT }}
           REPOSITORY: ${{ github.repository }}
         run: |
+          test -n "$GH_TOKEN" || { echo "Missing FUSIONCORE_PAT repository secret"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add LobbyGuardian/Plugin/PracticeExtras.cs LobbyGuardian/Plugin/ClientFeatures.cs LobbyGuardian/Plugin/UtilityFull.cs fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianOverlay.java
+          if git diff --cached --quiet; then echo "No source changes to commit"; exit 1; fi
+          git commit -m "Fix LobbyGuardian v4.4.21 stability and remove Click TP"
+          git push
           curl --fail-with-body -sS -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/$REPOSITORY/actions/workflows/lobbyguardian-v4420-online-host-controls.yml/dispatches" \
             -d '{"ref":"main"}'
-          echo "Dispatched the existing Android workflow with the v4.4.21 patch."
+          echo "Dispatched Android build."
