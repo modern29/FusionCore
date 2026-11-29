@@ -1,0 +1,61 @@
+name: Repair Nocturne Path fix and rebuild
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  repair-and-dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out FusionCore
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: true
+
+      - name: Patch the actual final compile point
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          workflow = Path(".github/workflows/nocturne-android.yml")
+          if not workflow.exists():
+              raise SystemExit("Could not find .github/workflows/nocturne-android.yml")
+
+          source = workflow.read_text(encoding="utf-8")
+
+          # This text is inside the embedded Python runner in the existing workflow.
+          needle = r"""if cmd is None:continue\n    print('::group::v4.2.8 inherited: '+label,flush=True)"""
+          replacement = r"""if cmd is None:continue\n    if label == 'Build v4.3.34 Android consolidated candidate APK':\n        import re\n        utility = pathlib.Path('LobbyGuardian/Plugin/UtilityEnhancements.cs')\n        if not utility.is_file():\n            raise RuntimeError('UtilityEnhancements.cs is missing before the final plugin build')\n        code = utility.read_text(encoding='utf-8')\n        fixed = re.sub(r'(?<!System\\.IO\\.)\\bPath\\.', 'System.IO.Path.', code)\n        if fixed == code and 'System.IO.Path.' not in code:\n            raise RuntimeError('Could not find Path references to qualify in UtilityEnhancements.cs')\n        utility.write_text(fixed, encoding='utf-8')\n        print('Applied System.IO.Path fix immediately before the final Android plugin build', flush=True)\n    print('::group::v4.2.8 inherited: '+label,flush=True)"""
+
+          if "Applied System.IO.Path fix immediately before the final Android plugin build" in source:
+              print("The final compile-point fix is already present; leaving the workflow unchanged.")
+          elif needle in source:
+              workflow.write_text(source.replace(needle, replacement, 1), encoding="utf-8")
+              print("Patched the real final compile step.")
+          else:
+              raise SystemExit("Could not locate the expected runner code. No changes made.")
+          PY
+
+      - name: Commit workflow correction
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/workflows/nocturne-android.yml
+          if git diff --cached --quiet; then
+            echo "No workflow change to commit."
+          else
+            git commit -m "Fix Nocturne Path namespace at final compile point"
+            git push origin HEAD:main
+          fi
+
+      - name: Start the corrected Nocturne build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run nocturne-android.yml --ref main
