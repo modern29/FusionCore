@@ -107,6 +107,19 @@ jobs:
           if startup in source:
               source = source.replace(startup, "        Logger = Log;", 1)
 
+          # Force the touch-friendly menu button on for Android.
+          config_anchor = "        NocturneConfig.Bind(Config);"
+          if source.count(config_anchor) != 1:
+              raise SystemExit("Expected exactly one NocturneConfig.Bind(Config) call")
+          source = source.replace(
+              config_anchor,
+              config_anchor
+              + "\n        NocturneConfig.MenuButton.Value = true;"
+              + "\n        Config.Save();"
+              + "\n        Logger.LogInfo(\"Android touch menu button enabled.\");",
+              1
+          )
+
           # Use the app-private temporary directory provided by BootstrapActivity.
           temp_anchor = "        ErrLog.Start();\n\n        InstallHarmonyXNoiseFilter();"
           temp_replacement = (
@@ -138,18 +151,6 @@ jobs:
           if temp_anchor not in source:
               raise SystemExit("Expected plugin startup/temp anchor not found")
           source = source.replace(temp_anchor, temp_replacement, 1)
-
-          # Enable Nocturne's touch-friendly on-screen menu button.
-          config_anchor = "        NocturneConfig.Bind(Config);"
-          if source.count(config_anchor) != 1:
-              raise SystemExit(
-                  "Expected exactly one NocturneConfig.Bind(Config) call"
-              )
-          source = source.replace(
-              config_anchor,
-              config_anchor + "\n        NocturneConfig.MenuButton.Value = true;",
-              1
-          )
 
           # Guard Harmony patching so a patch failure does not block menu initialization.
           patch_pattern = (
@@ -184,7 +185,7 @@ jobs:
               count=1
           )
 
-          # Replace AddTracked<T> by matching its C# structure, not whitespace-sensitive text.
+          # Replace AddTracked<T> by matching its C# structure.
           add_pattern = re.compile(
               r"(?ms)^    private void AddTracked<T>\(\) where T : MonoBehaviour\n"
               r"    \{\n"
@@ -304,7 +305,6 @@ jobs:
           ET.indent(tree, space="  ")
           tree.write(project, encoding="utf-8", xml_declaration=True)
           print("Android Nocturne source prepared successfully.")
-          print("Touch-friendly Nocturne menu button enabled.")
           PY
 
       - name: Restore and resolve Android interop references
