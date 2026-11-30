@@ -1,4 +1,4 @@
-name: Nocturne Android APK (Menu Fix)
+name: Nocturne Android APK (Touch Menu Fix)
 
 on:
 workflow_dispatch:
@@ -86,20 +86,21 @@ steps:
       plugin = root / "Core/NocturnePlugin.cs"
       chat = root / "Chat/ChatPatches.cs"
       player_gfx = root / "Music/PlayerGfx.cs"
+      button = root / "Menu/NocturneMenuButton.cs"
 
-      for p in (project, plugin, chat, player_gfx):
+      for p in (project, plugin, chat, player_gfx, button):
           if not p.is_file():
               raise SystemExit(f"Required upstream source missing: {p}")
 
       source = plugin.read_text(encoding="utf-8-sig")
 
-      # Force the touch-friendly menu button on, even if an old
-      # BepInEx configuration file has MenuButton=false saved.
+      # Force the touch menu button on, even if an old config says false.
       config_anchor = "        NocturneConfig.Bind(Config);"
       config_fix = (
           config_anchor + "\n"
           "        NocturneConfig.MenuButton.Value = true;\n"
-          "        Logger.LogInfo(\"Android fix: Nocturne touch menu button forced enabled.\");"
+          "        Config.Save();\n"
+          "        Logger.LogInfo(\"Android UI: touch menu button enabled.\");"
       )
 
       if source.count(config_anchor) != 1:
@@ -107,6 +108,7 @@ steps:
 
       source = source.replace(config_anchor, config_fix, 1)
 
+      # Remove the Windows-only process restriction.
       gate = '[BepInProcess("Among Us.exe")]'
       if gate not in source:
           raise SystemExit("Expected Windows BepInProcess gate was not found")
@@ -120,11 +122,10 @@ steps:
       if startup in source:
           source = source.replace(startup, "        Logger = Log;", 1)
 
-      # Use the app-private temporary directory provided by BootstrapActivity.
+      # Use app-private temporary storage provided by BootstrapActivity.
       temp_anchor = "        ErrLog.Start();\n\n        InstallHarmonyXNoiseFilter();"
       temp_replacement = (
           "        ErrLog.Start();\n\n"
-          "        // Use app-private temp storage on Android.\n"
           "        try\n"
           "        {\n"
           "            var androidTemp = System.Environment.GetEnvironmentVariable(\"TMPDIR\");\n"
@@ -138,7 +139,7 @@ steps:
           "            }\n"
           "            else\n"
           "            {\n"
-          "                Logger.LogWarning(\"TMPDIR was not provided by the Android bootstrap.\");\n"
+          "                Logger.LogWarning(\"TMPDIR was not provided by Android bootstrap.\");\n"
           "            }\n"
           "        }\n"
           "        catch (System.Exception tempError)\n"
@@ -152,7 +153,7 @@ steps:
           raise SystemExit("Expected plugin startup/temp anchor not found")
       source = source.replace(temp_anchor, temp_replacement, 1)
 
-      # Guard Harmony patching so a patch failure does not block menu initialization.
+      # Keep the Harmony error visible in logs if patching fails.
       patch_pattern = (
           r"(?m)^(?P<indent>[ \t]*)"
           r"_harmony\.PatchAll\(typeof\(NocturnePlugin\)\.Assembly\);[ \t]*$"
@@ -169,7 +170,7 @@ steps:
               f"{indent}}}\n"
               f"{indent}catch (System.Exception patchError)\n"
               f"{indent}{{\n"
-              f"{indent}    Logger.LogError(\"Harmony patching failed on Android; continuing with Nocturne UI initialization: \" + patchError);\n"
+              f"{indent}    Logger.LogError(\"Harmony patching failed on Android: \" + patchError);\n"
               f"{indent}}}"
           )
 
@@ -177,7 +178,6 @@ steps:
       if patch_count != 1:
           raise SystemExit(f"Expected exactly one Harmony PatchAll call, found {patch_count}")
 
-      # Remove the original Harmony reference assignment after the guarded call.
       source = re.sub(
           r"(?m)^([ \t]*)_harmonyRef = _harmony;\n(?=[ \t]*ApplyTelemetryPreference\(\);)",
           "",
@@ -185,7 +185,7 @@ steps:
           count=1
       )
 
-      # Replace AddTracked<T> by matching its C# structure, not whitespace-sensitive text.
+      # Log component initialization failures rather than silently losing UI components.
       add_pattern = re.compile(
           r"(?ms)^    private void AddTracked<T>\(\) where T : MonoBehaviour\n"
           r"    \{\n"
@@ -194,6 +194,7 @@ steps:
           r"            _components\.Add\(comp\);\n"
           r"    \}"
       )
+
       new_add = "\n".join([
           "    private void AddTracked<T>() where T : MonoBehaviour",
           "    {",
@@ -216,6 +217,7 @@ steps:
           "        }",
           "    }"
       ])
+
       source, add_count = add_pattern.subn(lambda _match: new_add, source)
       if add_count != 1:
           raise SystemExit(f"Expected exactly one AddTracked<T> method, found {add_count}")
@@ -229,7 +231,6 @@ steps:
               raise SystemExit(f"Expected optional registration missing: {call.strip()}")
           source = source.replace(call, "", 1)
 
-      # Confirm the actual menu components remain registered.
       for call in (
           "AddTracked<NocturneMenu>();",
           "AddTracked<NocturneHud>();",
@@ -239,6 +240,27 @@ steps:
               raise SystemExit(f"Required menu registration missing: {call}")
 
       plugin.write_text(source, encoding="utf-8")
+
+      # LobbyGuardian-inspired Android touch launcher visibility:
+      # do not hide the launcher just because the current scene has no HUD.
+      button_source = button.read_text(encoding="utf-8-sig")
+      old_visibility = """        if (!NocturneConfig.MenuButton.Value || NocturneMenu.Rebinding)
+          return false;
+      return HudManager.InstanceExists || AtMainMenu();"""
+
+      new_visibility = """        if (!NocturneConfig.MenuButton.Value || NocturneMenu.Rebinding)
+          return false;
+      if (Application.isMobilePlatform)
+          return true;
+      return HudManager.InstanceExists || AtMainMenu();"""
+
+      if button_source.count(old_visibility) != 1:
+          raise SystemExit("Could not uniquely locate Nocturne mobile button visibility check")
+
+      button.write_text(
+          button_source.replace(old_visibility, new_visibility, 1),
+          encoding="utf-8"
+      )
 
       # Replace unsupported legacy TextBoxTMP caretPos references.
       chat_source = chat.read_text(encoding="utf-8-sig")
