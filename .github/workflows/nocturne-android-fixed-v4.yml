@@ -1,0 +1,116 @@
+name: Nocturne Android - Full Port Build Fixed v4
+
+'on':
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/Nocturne-android.yml'
+      - '.github/workflows/nocturne-android.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  nocturne-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout FusionCore
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install PyYAML
+        run: python3 -m pip install --user PyYAML
+
+      - name: Extract and run the real Nocturne build pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import subprocess
+          import yaml
+
+          path = Path(".github/workflows/Nocturne-android.yml")
+          workflow = path.read_text(encoding="utf-8")
+
+          step_name = "    - name: Build consolidated Utility+ panel, host tools, role/ghost display, copy on leave; preserve DM and noclip"
+          step_pos = workflow.find(step_name)
+          if step_pos < 0:
+              raise SystemExit("FAIL: real Nocturne build step was not found")
+
+          run_marker = '      run: "'
+          run_pos = workflow.find(run_marker, step_pos)
+          if run_pos < 0:
+              raise SystemExit("FAIL: real Nocturne run scalar was not found")
+
+          value_start = run_pos + len("      run: ")
+
+          # The existing workflow is one YAML double-quoted scalar containing
+          # an entire Python script. Find its actual closing quote by looking
+          # for the unique closing marker of the heredoc, not the next
+          # '- name:' (the script itself contains '- name:' text).
+          end_marker = "\\nPYTHON\""
+          end_pos = workflow.find(end_marker, value_start)
+          if end_pos < 0:
+              raise SystemExit("FAIL: could not find the end of the Nocturne run scalar")
+
+          scalar = workflow[value_start:end_pos + len(end_marker) - len("PYTHON")]
+          if not scalar.startswith('"') or not scalar.endswith('"'):
+              raise SystemExit("FAIL: extracted Nocturne scalar is malformed")
+
+          # Decode only this scalar. We deliberately do NOT parse the whole
+          # workflow because the existing file contains a very large quoted
+          # scalar that PyYAML rejects when parsing the entire document.
+          script = yaml.safe_load(scalar)
+          if not isinstance(script, str) or "PYTHON" not in script:
+              raise SystemExit("FAIL: extracted Nocturne build script is invalid")
+
+          print("Validated the real Nocturne build script; executing it now...")
+          subprocess.run(
+              ["bash", "-e", "-o", "pipefail", "-c", script],
+              check=True
+          )
+          PYTHON
+
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Checking for APKs..."
+          find . -type f -name '*.apk' -print
+
+          APK="$(find fusionApp/build/outputs -type f -name '*.apk' -print -quit 2>/dev/null || true)"
+          if [ -z "$APK" ]; then
+            APK="$(find . -type f -name '*.apk' -print -quit)"
+          fi
+
+          if [ -z "$APK" ]; then
+            echo "FAIL: No APK was produced."
+            exit 1
+          fi
+
+          echo "Verified APK: $APK"
+          echo "NOCTURNE_APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Upload Nocturne Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-FusionCore-Android-Full-Port
+          path: ${{ env.NOCTURNE_APK }}
+          if-no-files-found: error
