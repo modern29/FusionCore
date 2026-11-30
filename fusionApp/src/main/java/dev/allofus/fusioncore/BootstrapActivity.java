@@ -34,13 +34,14 @@ jobs:
           curl --fail --location --silent --show-error https://raw.githubusercontent.com/modern29/FusionCore/9ab574aa8759c29b34a7a2ad1af5260237d52e0/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java --output fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           grep -q 'configureRuntimeTempDirectory' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          echo "Restored known-good BootstrapActivity.java."
 
       - name: Extract supplied Android interop assemblies
         shell: bash
         run: |
           set -euo pipefail
           ARCHIVE="interop/nocturne-full-interop(1).zip"
-          test -s "$ARCHIVE"
+          test -s "$ARCHIVE" || { echo "Missing $ARCHIVE in repository"; exit 1; }
           mkdir -p /tmp/nocturne-android-interop
           unzip -oq "$ARCHIVE" -d /tmp/nocturne-android-interop
           test -s /tmp/nocturne-android-interop/Assembly-CSharp.dll
@@ -107,9 +108,11 @@ jobs:
           if startup in source:
               source = source.replace(startup, "        Logger = Log;", 1)
 
+          # Use the app-private temporary directory provided by BootstrapActivity.
           temp_anchor = "        ErrLog.Start();\n\n        InstallHarmonyXNoiseFilter();"
           temp_replacement = (
               "        ErrLog.Start();\n\n"
+              "        // Use app-private temp storage on Android.\n"
               "        try\n"
               "        {\n"
               "            var androidTemp = System.Environment.GetEnvironmentVariable(\"TMPDIR\");\n"
@@ -137,6 +140,7 @@ jobs:
               raise SystemExit("Expected plugin startup/temp anchor not found")
           source = source.replace(temp_anchor, temp_replacement, 1)
 
+          # Guard Harmony patching so a patch failure does not block menu initialization.
           patch_pattern = (
               r"(?m)^(?P<indent>[ \t]*)"
               r"_harmony\.PatchAll\(typeof\(NocturnePlugin\)\.Assembly\);[ \t]*$"
@@ -161,6 +165,7 @@ jobs:
           if patch_count != 1:
               raise SystemExit(f"Expected exactly one Harmony PatchAll call, found {patch_count}")
 
+          # Remove the original Harmony reference assignment after the guarded call.
           source = re.sub(
               r"(?m)^([ \t]*)_harmonyRef = _harmony;\n(?=[ \t]*ApplyTelemetryPreference\(\);)",
               "",
@@ -168,6 +173,7 @@ jobs:
               count=1
           )
 
+          # Replace AddTracked<T> by matching its C# structure, not whitespace-sensitive text.
           add_pattern = re.compile(
               r"(?ms)^    private void AddTracked<T>\(\) where T : MonoBehaviour\n"
               r"    \{\n"
@@ -176,7 +182,6 @@ jobs:
               r"            _components\.Add\(comp\);\n"
               r"    \}"
           )
-
           new_add = "\n".join([
               "    private void AddTracked<T>() where T : MonoBehaviour",
               "    {",
@@ -199,11 +204,11 @@ jobs:
               "        }",
               "    }"
           ])
-
           source, add_count = add_pattern.subn(lambda _match: new_add, source)
           if add_count != 1:
               raise SystemExit(f"Expected exactly one AddTracked<T> method, found {add_count}")
 
+          # Exclude desktop-only music and Discord components.
           for call in (
               "        AddTracked<NocturneMusicPlayer>();\n",
               "        AddTracked<NocturneDiscordPresence>();\n"
@@ -212,6 +217,7 @@ jobs:
                   raise SystemExit(f"Expected optional registration missing: {call.strip()}")
               source = source.replace(call, "", 1)
 
+          # Confirm the actual menu components remain registered.
           for call in (
               "AddTracked<NocturneMenu>();",
               "AddTracked<NocturneHud>();",
@@ -222,17 +228,19 @@ jobs:
 
           plugin.write_text(source, encoding="utf-8")
 
+          # Replace unsupported legacy TextBoxTMP caretPos references.
           chat_source = chat.read_text(encoding="utf-8-sig")
           if chat_source.count("box.caretPos") != 2:
               raise SystemExit("Expected exactly two legacy caretPos references")
           chat.write_text(chat_source.replace("box.caretPos", "cur.Length"), encoding="utf-8")
 
+          # Keep shared graphics utility while removing desktop player dependencies.
           gfx_source = player_gfx.read_text(encoding="utf-8-sig")
           if "PlayerPoster.W" not in gfx_source:
               raise SystemExit("Expected PlayerPoster.W dependency was not found")
           player_gfx.write_text(gfx_source.replace("PlayerPoster.W", "300f"), encoding="utf-8")
 
-          # FIX 1: Override any previously saved false setting.
+          # Force the original button setting on for Android installs.
           config_source = config.read_text(encoding="utf-8-sig")
           config_anchor = '        MenuButtonY = config.Bind("QoL", "MenuButtonY", -1f, "Saved Y of the on-screen menu button (-1 = auto).");'
           if config_source.count(config_anchor) != 1:
@@ -244,14 +252,49 @@ jobs:
           )
           config.write_text(config_source, encoding="utf-8")
 
-          # FIX 2: Remove the desktop HUD/main-menu visibility requirement.
+          # Remove the old desktop HUD/main-menu visibility gate.
           button_source = menu_button.read_text(encoding="utf-8-sig")
           visibility_anchor = "        return HudManager.InstanceExists || AtMainMenu();"
           if button_source.count(visibility_anchor) != 1:
               raise SystemExit("Menu button visibility anchor not found")
+          button_source = button_source.replace(visibility_anchor, "        return true;", 1)
+
+          # Add a standalone Unity OnGUI touch button. This is drawn by Unity
+          # itself and does not depend on NocturneGuiHost.DrawGui being called.
+          draw_anchor = "    internal void DrawGui()" + chr(10) + "    {"
+          if button_source.count(draw_anchor) != 1:
+              raise SystemExit("NocturneMenuButton.DrawGui anchor not found")
+          android_button = """    public void OnGUI()
+          {
+              if (NocturneGate.Tripped) return;
+
+              Rect safe = Screen.safeArea;
+              Rect button = new Rect(
+                  safe.xMin + 16f,
+                  Screen.height - safe.yMax + 16f,
+                  176f,
+                  50f
+              );
+
+              int oldDepth = GUI.depth;
+              Color oldBackground = GUI.backgroundColor;
+              GUI.depth = -10000;
+              GUI.backgroundColor = new Color(0.10f, 0.34f, 0.68f, 0.96f);
+
+              if (GUI.Button(button, NocturneMenu.Opened ? "CLOSE NOCTURNE" : "OPEN NOCTURNE"))
+              {
+                  NocturneMenu.ToggleRequest = true;
+                  NocturnePlugin.Logger?.LogInfo("Android Nocturne toggle button pressed.");
+              }
+
+              GUI.backgroundColor = oldBackground;
+              GUI.depth = oldDepth;
+          }
+
+          """
           button_source = button_source.replace(
-              visibility_anchor,
-              "        return true;",
+              draw_anchor,
+              android_button + draw_anchor,
               1
           )
           menu_button.write_text(button_source, encoding="utf-8")
