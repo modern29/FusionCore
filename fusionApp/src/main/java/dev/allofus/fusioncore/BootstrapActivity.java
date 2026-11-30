@@ -656,16 +656,27 @@ jobs:
               if len(assets) != 1:
                   raise SystemExit(f"Expected one BepInEx-arm64.zip, got {assets}")
               runtime_data = apk.read(assets[0])
-              classes = [name for name in apk.namelist() if name.endswith("classes.dex")]
-              if not classes:
+              dex_files = [name for name in apk.namelist() if name.endswith(".dex")]
+              if not dex_files:
                   raise SystemExit("APK contains no classes.dex")
+              dex_data = b"".join(apk.read(name) for name in dex_files)
+
+          if b"NocturneAndroidOverlay" not in dex_data:
+              raise SystemExit("Native Nocturne Android overlay is missing from compiled DEX")
+          if b"NOCTURNE" not in dex_data:
+              raise SystemExit("Native Nocturne menu button label is missing from compiled DEX")
 
           with zipfile.ZipFile(BytesIO(runtime_data)) as runtime:
               if "plugins/NocturneMenu.dll" not in runtime.namelist():
                   raise SystemExit("NocturneMenu.dll is missing from embedded runtime")
+              plugin_data = runtime.read("plugins/NocturneMenu.dll")
 
-          print(f"Verified Nocturne plugin is embedded in {apk_path}")
-          print("Verified APK contains compiled Android application classes.")
+          for required in (b"NocturneAndroidBridge", b"nocturne-menu-toggle", b"ToggleRequest"):
+              if required not in plugin_data:
+                  raise SystemExit(f"Managed menu bridge marker missing from embedded plugin: {required!r}")
+
+          print(f"Verified native Android overlay and managed Nocturne menu bridge in {apk_path}")
+          print("Verified NocturneMenu.dll is embedded in the APK runtime.")
           PY
 
           echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
