@@ -77,7 +77,9 @@ jobs:
           plugin = root / "Core/NocturnePlugin.cs"
           deps = root / "Core/NocturneDependencies.cs"
           discord = root / "Extras/NocturneDiscordPresence.cs"
-          for p in (project, plugin, deps, discord):
+          chat = root / "Chat/ChatPatches.cs"
+          player_gfx = root / "Music/PlayerGfx.cs"
+          for p in (project, plugin, deps, discord, chat, player_gfx):
               if not p.is_file():
                   raise SystemExit(f"Required upstream source missing: {p}")
 
@@ -94,6 +96,19 @@ jobs:
                   raise SystemExit(f"Expected optional registration missing: {call.strip()}")
               source = source.replace(call, "", 1)
           plugin.write_text(source, encoding="utf-8")
+
+          # TextBoxTMP on the Android game build exposes TMP_InputField.caretPosition.
+          chat_source = chat.read_text(encoding="utf-8-sig")
+          if chat_source.count("box.caretPos") != 2:
+              raise SystemExit("Expected exactly two legacy TextBoxTMP caretPos references")
+          chat.write_text(chat_source.replace("box.caretPos", "box.caretPosition"), encoding="utf-8")
+
+          # PlayerGfx is shared UI/texture utility code stored in Music/. Keep it,
+          # while excluding the actual music player implementation.
+          gfx_source = player_gfx.read_text(encoding="utf-8-sig")
+          if "PlayerPoster.W" not in gfx_source:
+              raise SystemExit("Expected PlayerPoster.W dependency was not found in PlayerGfx")
+          player_gfx.write_text(gfx_source.replace("PlayerPoster.W", "300f"), encoding="utf-8")
 
           tree = ET.parse(project)
           xml = tree.getroot()
@@ -117,13 +132,18 @@ jobs:
           android = ET.SubElement(xml, "ItemGroup")
           ET.SubElement(android, "Compile", {"Remove": "Extras/NocturneDiscordPresence.cs"})
           ET.SubElement(android, "Compile", {"Remove": "Music/**/*.cs"})
+          ET.SubElement(android, "Compile", {"Include": "Music/PlayerGfx.cs"})
+          ET.SubElement(android, "Compile", {"Remove": "Music/NocturneMusicPlayer.cs"})
+          ET.SubElement(android, "Compile", {"Remove": "Music/PlayerPoster.cs"})
+          ET.SubElement(android, "Compile", {"Remove": "Music/PlayerPanels.cs"})
+          ET.SubElement(android, "Compile", {"Remove": "Music/PlayerCovers.cs"})
           ET.SubElement(android, "PackageReference", {"Include": "BepInEx.Unity.IL2CPP", "Version": os.environ["BEPINEX_VERSION"], "PrivateAssets": "all", "ExcludeAssets": "runtime;native"})
           for target in list(xml.findall("Target")):
               if target.attrib.get("Name") == "CopyVersionedDll":
                   xml.remove(target)
           ET.indent(tree, space="  ")
           tree.write(project, encoding="utf-8", xml_declaration=True)
-          print("Prepared project; music player and desktop Discord presence excluded.")
+          print("Prepared Android project; music player and desktop Discord presence excluded; shared PlayerGfx utility retained.")
           PY
 
       - name: Restore and resolve Android interop references
