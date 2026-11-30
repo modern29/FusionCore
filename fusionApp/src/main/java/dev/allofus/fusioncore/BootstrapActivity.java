@@ -611,6 +611,24 @@ jobs:
           print("Installed native Android Nocturne menu button and lifecycle hooks.")
           PY
 
+      - name: Use preinstalled Java toolchain in CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("settings.gradle.kts")
+          source = path.read_text(encoding="utf-8")
+          block = '''plugins {
+              id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
+          }
+          '''
+          if block not in source:
+              raise SystemExit("Expected Foojay resolver plugin block not found; refusing to alter settings.gradle.kts")
+          path.write_text(source.replace(block, "", 1), encoding="utf-8")
+          print("Using the Java 17 toolchain already installed by setup-java; removed unnecessary Foojay resolver download.")
+          PY
+
       - name: Build FusionCore APK
         shell: bash
         run: |
