@@ -1,5 +1,5 @@
 
-name: Nocturne Android APK (Menu Fix)
+name: Nocturne Android APK (Touch Menu Fix)
 
 on:
   workflow_dispatch:
@@ -35,7 +35,7 @@ jobs:
           curl --fail --location --silent --show-error https://raw.githubusercontent.com/modern29/FusionCore/9ab574aa8759c29b34a7a2ad1af5260237d52e0/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java --output fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           grep -q 'configureRuntimeTempDirectory' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
-          echo "Restored known-good BootstrapActivity.java with app-private temp directory setup."
+          echo "Restored known-good BootstrapActivity.java."
 
       - name: Extract supplied Android interop assemblies
         shell: bash
@@ -47,7 +47,6 @@ jobs:
           unzip -oq "$ARCHIVE" -d /tmp/nocturne-android-interop
           test -s /tmp/nocturne-android-interop/Assembly-CSharp.dll
           test -s /tmp/nocturne-android-interop/Il2CppInterop.Runtime.dll
-          echo "Android interop archive extracted successfully."
 
       - name: Checkout pinned Nocturne source
         run: |
@@ -73,7 +72,7 @@ jobs:
           dotnet nuget add source https://api.nuget.org/v3/index.json --name nuget.org
           dotnet nuget add source https://nuget.bepinex.dev/v3/index.json --name bepinex
 
-      - name: Prepare Android-compatible Nocturne project and make menu initialization resilient
+      - name: Prepare Android-compatible Nocturne project
         shell: bash
         run: |
           set -euo pipefail
@@ -88,26 +87,31 @@ jobs:
           plugin = root / "Core/NocturnePlugin.cs"
           chat = root / "Chat/ChatPatches.cs"
           player_gfx = root / "Music/PlayerGfx.cs"
+
           for p in (project, plugin, chat, player_gfx):
               if not p.is_file():
                   raise SystemExit(f"Required upstream source missing: {p}")
 
           source = plugin.read_text(encoding="utf-8-sig")
+
           gate = '[BepInProcess("Among Us.exe")]'
           if gate not in source:
               raise SystemExit("Expected Windows BepInProcess gate was not found")
           source = source.replace(gate + "\n", "", 1)
 
-          # The desktop dependency bootstrap extracts bundled Windows/WinRT DLLs.
-          startup = "        NocturneDependencies.Setup();\n        Logger = Log;\n        NocturneDependencies.FlushLog();"
+          startup = (
+              "        NocturneDependencies.Setup();\n"
+              "        Logger = Log;\n"
+              "        NocturneDependencies.FlushLog();"
+          )
           if startup in source:
               source = source.replace(startup, "        Logger = Log;", 1)
 
-          # Set managed temp variables from the app-private TMPDIR established by BootstrapActivity.
+          # Use the app-private temporary directory provided by BootstrapActivity.
           temp_anchor = "        ErrLog.Start();\n\n        InstallHarmonyXNoiseFilter();"
           temp_replacement = (
               "        ErrLog.Start();\n\n"
-              "        // MonoMod/Harmony may otherwise resolve temp files to unwritable /data/.cache.\n"
+              "        // Use app-private temp storage on Android.\n"
               "        try\n"
               "        {\n"
               "            var androidTemp = System.Environment.GetEnvironmentVariable(\"TMPDIR\");\n"
@@ -130,12 +134,28 @@ jobs:
               "        }\n\n"
               "        InstallHarmonyXNoiseFilter();"
           )
+
           if temp_anchor not in source:
-              raise SystemExit("Expected plugin startup/temp anchor not found; refusing unsafe edit")
+              raise SystemExit("Expected plugin startup/temp anchor not found")
           source = source.replace(temp_anchor, temp_replacement, 1)
 
-          # Match PatchAll independently of surrounding whitespace.
-          patch_pattern = r"(?m)^(?P<indent>[ \t]*)_harmony\.PatchAll\(typeof\(NocturnePlugin\)\.Assembly\);[ \t]*$"
+          # Enable Nocturne's touch-friendly on-screen menu button.
+          config_anchor = "        NocturneConfig.Bind(Config);"
+          if source.count(config_anchor) != 1:
+              raise SystemExit(
+                  "Expected exactly one NocturneConfig.Bind(Config) call"
+              )
+          source = source.replace(
+              config_anchor,
+              config_anchor + "\n        NocturneConfig.MenuButton.Value = true;",
+              1
+          )
+
+          # Guard Harmony patching so a patch failure does not block menu initialization.
+          patch_pattern = (
+              r"(?m)^(?P<indent>[ \t]*)"
+              r"_harmony\.PatchAll\(typeof\(NocturnePlugin\)\.Assembly\);[ \t]*$"
+          )
 
           def guard_patch(match):
               indent = match.group("indent")
@@ -154,11 +174,9 @@ jobs:
 
           source, patch_count = re.subn(patch_pattern, guard_patch, source)
           if patch_count != 1:
-              raise SystemExit(
-                  f"Expected exactly one Harmony PatchAll call, found {patch_count}"
-              )
+              raise SystemExit(f"Expected exactly one Harmony PatchAll call, found {patch_count}")
 
-          # Remove the original assignment if it remains after the PatchAll call.
+          # Remove the original Harmony reference assignment after the guarded call.
           source = re.sub(
               r"(?m)^([ \t]*)_harmonyRef = _harmony;\n(?=[ \t]*ApplyTelemetryPreference\(\);)",
               "",
@@ -166,39 +184,42 @@ jobs:
               count=1
           )
 
-          # Isolate failures per component so one unsupported Android component cannot prevent
-          # NocturneMenu / NocturneHud / NocturneMenuButton from being attempted.
-          old_add = '''    private void AddTracked<T>() where T : MonoBehaviour
-          {
-              T comp = AddComponent<T>();
-              if (comp != null)
-                  _components.Add(comp);
-          }'''
-          new_add = '''    private void AddTracked<T>() where T : MonoBehaviour
-          {
-              try
-              {
-                  T comp = AddComponent<T>();
-                  if (comp != null)
-                  {
-                      _components.Add(comp);
-                      Logger?.LogInfo("Initialized Nocturne component: " + typeof(T).FullName);
-                  }
-                  else
-                  {
-                      Logger?.LogError("Nocturne component returned null: " + typeof(T).FullName);
-                  }
-              }
-              catch (System.Exception componentError)
-              {
-                  Logger?.LogError("Failed to initialize Nocturne component " + typeof(T).FullName + ": " + componentError);
-              }
-          }'''
-          if old_add not in source:
-              raise SystemExit("Expected AddTracked<T> method not found; refusing unsafe edit")
-          source = source.replace(old_add, new_add, 1)
+          # Replace AddTracked<T> by matching its C# structure, not whitespace-sensitive text.
+          add_pattern = re.compile(
+              r"(?ms)^    private void AddTracked<T>\(\) where T : MonoBehaviour\n"
+              r"    \{\n"
+              r"        T comp = AddComponent<T>\(\);\n"
+              r"        if \(comp != null\)\n"
+              r"            _components\.Add\(comp\);\n"
+              r"    \}"
+          )
+          new_add = "\n".join([
+              "    private void AddTracked<T>() where T : MonoBehaviour",
+              "    {",
+              "        try",
+              "        {",
+              "            T comp = AddComponent<T>();",
+              "            if (comp != null)",
+              "            {",
+              "                _components.Add(comp);",
+              "                Logger?.LogInfo(\"Initialized Nocturne component: \" + typeof(T).FullName);",
+              "            }",
+              "            else",
+              "            {",
+              "                Logger?.LogError(\"Nocturne component returned null: \" + typeof(T).FullName);",
+              "            }",
+              "        }",
+              "        catch (System.Exception componentError)",
+              "        {",
+              "            Logger?.LogError(\"Failed to initialize Nocturne component \" + typeof(T).FullName + \": \" + componentError);",
+              "        }",
+              "    }"
+          ])
+          source, add_count = add_pattern.subn(lambda _match: new_add, source)
+          if add_count != 1:
+              raise SystemExit(f"Expected exactly one AddTracked<T> method, found {add_count}")
 
-          # Exclude only the desktop music player and desktop Discord presence.
+          # Exclude desktop-only music and Discord components.
           for call in (
               "        AddTracked<NocturneMusicPlayer>();\n",
               "        AddTracked<NocturneDiscordPresence>();\n"
@@ -207,26 +228,27 @@ jobs:
                   raise SystemExit(f"Expected optional registration missing: {call.strip()}")
               source = source.replace(call, "", 1)
 
+          # Confirm the actual menu components remain registered.
           for call in (
               "AddTracked<NocturneMenu>();",
               "AddTracked<NocturneHud>();",
               "AddTracked<NocturneMenuButton>();"
           ):
               if call not in source:
-                  raise SystemExit(f"Required menu component registration missing: {call}")
+                  raise SystemExit(f"Required menu registration missing: {call}")
 
           plugin.write_text(source, encoding="utf-8")
 
-          # Android TextBoxTMP does not expose the legacy caretPos property.
+          # Replace unsupported legacy TextBoxTMP caretPos references.
           chat_source = chat.read_text(encoding="utf-8-sig")
           if chat_source.count("box.caretPos") != 2:
-              raise SystemExit("Expected exactly two legacy TextBoxTMP caretPos references")
+              raise SystemExit("Expected exactly two legacy caretPos references")
           chat.write_text(chat_source.replace("box.caretPos", "cur.Length"), encoding="utf-8")
 
-          # PlayerGfx is shared UI/texture utility code; keep it while excluding the player.
+          # Keep shared graphics utility while removing desktop player dependencies.
           gfx_source = player_gfx.read_text(encoding="utf-8-sig")
           if "PlayerPoster.W" not in gfx_source:
-              raise SystemExit("Expected PlayerPoster.W dependency was not found in PlayerGfx")
+              raise SystemExit("Expected PlayerPoster.W dependency was not found")
           player_gfx.write_text(gfx_source.replace("PlayerPoster.W", "300f"), encoding="utf-8")
 
           tree = ET.parse(project)
@@ -234,6 +256,7 @@ jobs:
           pg = xml.find("PropertyGroup")
           if pg is None:
               pg = ET.SubElement(xml, "PropertyGroup")
+
           for tag, value in (
               ("TargetFramework", "net10.0"),
               ("DefineConstants", "$(DefineConstants);NOCTURNE_ANDROID"),
@@ -280,7 +303,8 @@ jobs:
 
           ET.indent(tree, space="  ")
           tree.write(project, encoding="utf-8", xml_declaration=True)
-          print("Android source prepared; Nocturne menu registrations retained and individually logged.")
+          print("Android Nocturne source prepared successfully.")
+          print("Touch-friendly Nocturne menu button enabled.")
           PY
 
       - name: Restore and resolve Android interop references
@@ -289,6 +313,7 @@ jobs:
           set -euo pipefail
           PROJECT="nocturne-src/src/Nocturne.csproj"
           dotnet restore "$PROJECT" --verbosity minimal
+
           python3 - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as ET
@@ -375,7 +400,7 @@ jobs:
           chmod +x ./gradlew
           ./gradlew :fusionApp:assembleDebug --stacktrace
 
-      - name: Verify Nocturne and repaired bootstrap are in APK
+      - name: Verify Nocturne is embedded in APK
         id: verify
         run: |
           set -euo pipefail
