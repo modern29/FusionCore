@@ -33,7 +33,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git show 9ab574aa8759c29b34a7a2ad1af5260237d52e0b:fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java > fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          curl --fail --location --silent --show-error https://raw.githubusercontent.com/modern29/FusionCore/9ab574aa8759c29b34a7a2ad1af5260237d52e0/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java --output fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           grep -q 'configureRuntimeTempDirectory' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           echo "Restored known-good BootstrapActivity.java with app-private temp directory setup."
