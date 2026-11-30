@@ -1,4 +1,3 @@
-
 name: Nocturne Android APK (Menu Fix)
 
 on:
@@ -35,14 +34,13 @@ jobs:
           curl --fail --location --silent --show-error https://raw.githubusercontent.com/modern29/FusionCore/9ab574aa8759c29b34a7a2ad1af5260237d52e0/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java --output fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           grep -q 'configureRuntimeTempDirectory' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
-          echo "Restored known-good BootstrapActivity.java."
 
       - name: Extract supplied Android interop assemblies
         shell: bash
         run: |
           set -euo pipefail
           ARCHIVE="interop/nocturne-full-interop(1).zip"
-          test -s "$ARCHIVE" || { echo "Missing $ARCHIVE in repository"; exit 1; }
+          test -s "$ARCHIVE"
           mkdir -p /tmp/nocturne-android-interop
           unzip -oq "$ARCHIVE" -d /tmp/nocturne-android-interop
           test -s /tmp/nocturne-android-interop/Assembly-CSharp.dll
@@ -52,197 +50,6 @@ jobs:
         run: |
           git clone https://github.com/Veltrix-s/OnyxMenu.git nocturne-src
           git -C nocturne-src checkout 7779298c15553baeabab95d8ab92b369d3a3af14
-
-      - name: Fix Nocturne Android menu button
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-
-          java = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/GameRuntime.java")
-          menu = Path("nocturne-src/src/Menu/NocturneMenu.cs")
-          js = java.read_text(encoding="utf-8")
-          cs = menu.read_text(encoding="utf-8-sig")
-
-          imports = [
-              "import android.graphics.Color;",
-              "import android.graphics.drawable.GradientDrawable;",
-              "import android.view.Gravity;",
-              "import android.view.View;",
-              "import android.widget.FrameLayout;",
-              "import android.widget.TextView;",
-              "import java.io.FileOutputStream;",
-          ]
-          marker = "import android.view.ViewGroup;"
-          if marker not in js:
-              raise SystemExit("GameRuntime ViewGroup import anchor missing")
-          for item in imports:
-              if item not in js:
-                  js = js.replace(marker, marker + "\n" + item, 1)
-
-          tracking = "        private final java.util.Set<Activity> gameActivities = Collections.newSetFromMap(new WeakHashMap<>());"
-          if tracking not in js:
-              raise SystemExit("GameRuntime gameActivities field anchor missing")
-          if "nocturneButtons" not in js:
-              js = js.replace(
-                  tracking,
-                  tracking + "\n        private final Map<Activity, View> nocturneButtons = Collections.synchronizedMap(new WeakHashMap<>());",
-                  1
-              )
-
-          methods = r"""
-                  private void attachNocturneButton(Activity activity) {
-                      try {
-                          if (nocturneButtons.containsKey(activity)) return;
-                          android.view.Window window = activity.getWindow();
-                          if (window == null) return;
-                          View decor = window.getDecorView();
-                          if (!(decor instanceof ViewGroup)) return;
-
-                          float density = activity.getResources().getDisplayMetrics().density;
-                          TextView button = new TextView(activity);
-                          button.setText("☰  NOCTURNE");
-                          button.setTextColor(Color.WHITE);
-                          button.setTextSize(14f);
-                          button.setGravity(Gravity.CENTER);
-                          button.setPadding((int)(16 * density), (int)(10 * density),
-                                            (int)(16 * density), (int)(10 * density));
-                          button.setElevation(18f);
-                          button.setClickable(true);
-                          button.setFocusable(true);
-                          GradientDrawable bg = new GradientDrawable(
-                              GradientDrawable.Orientation.LEFT_RIGHT,
-                              new int[] { Color.rgb(38, 40, 58), Color.rgb(92, 63, 150) });
-                          bg.setCornerRadius(12 * density);
-                          button.setBackground(bg);
-                          button.setOnClickListener(v -> {
-                              try {
-                                  File dir = new File(activity.getCacheDir(), "fusion-tmp");
-                                  if (!dir.exists() && !dir.mkdirs()) {
-                                      Log.e("GameRuntime", "Cannot create Nocturne bridge directory");
-                                      return;
-                                  }
-                                  File marker = new File(dir, "nocturne-menu-toggle");
-                                  try (FileOutputStream out = new FileOutputStream(marker, false)) {
-                                      out.write(1);
-                                      out.flush();
-                                  }
-                              } catch (Exception e) {
-                                  Log.e("GameRuntime", "Nocturne menu click bridge failed", e);
-                              }
-                          });
-
-                          FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                              ViewGroup.LayoutParams.WRAP_CONTENT,
-                              ViewGroup.LayoutParams.WRAP_CONTENT,
-                              Gravity.TOP | Gravity.END);
-                          lp.topMargin = (int)(72 * density);
-                          lp.rightMargin = (int)(12 * density);
-                          ((ViewGroup) decor).addView(button, lp);
-                          nocturneButtons.put(activity, button);
-                          Log.i("GameRuntime", "Nocturne Android menu button attached");
-                      } catch (Exception e) {
-                          Log.e("GameRuntime", "Could not attach Nocturne Android menu button", e);
-                      }
-                  }
-
-                  private void detachNocturneButton(Activity activity) {
-                      View button = nocturneButtons.remove(activity);
-                      if (button != null && button.getParent() instanceof ViewGroup) {
-                          ((ViewGroup) button.getParent()).removeView(button);
-                      }
-                  }
-          """
-          if "attachNocturneButton(Activity activity)" not in js:
-              anchor = "        private void prepare(Activity activity) {"
-              if anchor not in js:
-                  raise SystemExit("GameRuntime prepare method anchor missing")
-              js = js.replace(anchor, methods + "\n" + anchor, 1)
-
-          old_resume = """        @Override public void callActivityOnResume(Activity activity) {
-              if (gameActivities.contains(activity)) InstrumentationHooks.applyTargetOrientation(activity);
-              original.callActivityOnResume(activity);
-          }"""
-          new_resume = """        @Override public void callActivityOnResume(Activity activity) {
-              boolean isGame = gameActivities.contains(activity);
-              if (isGame) InstrumentationHooks.applyTargetOrientation(activity);
-              original.callActivityOnResume(activity);
-              if (isGame) attachNocturneButton(activity);
-          }"""
-          if old_resume in js:
-              js = js.replace(old_resume, new_resume, 1)
-          elif new_resume not in js:
-              raise SystemExit("GameRuntime callActivityOnResume anchor missing")
-
-          old_destroy = """        @Override public void callActivityOnDestroy(Activity activity) {
-              pendingIntents.remove(activity);
-              gameActivities.remove(activity);
-              original.callActivityOnDestroy(activity);
-          }"""
-          new_destroy = """        @Override public void callActivityOnDestroy(Activity activity) {
-              detachNocturneButton(activity);
-              pendingIntents.remove(activity);
-              gameActivities.remove(activity);
-              original.callActivityOnDestroy(activity);
-          }"""
-          if old_destroy in js:
-              js = js.replace(old_destroy, new_destroy, 1)
-          elif new_destroy not in js:
-              raise SystemExit("GameRuntime callActivityOnDestroy anchor missing")
-
-          poll = """
-              private static float _nextAndroidTogglePoll;
-
-              private static void PollAndroidToggle()
-              {
-          #if NOCTURNE_ANDROID
-                  if (Time.unscaledTime < _nextAndroidTogglePoll) return;
-                  _nextAndroidTogglePoll = Time.unscaledTime + 0.10f;
-                  try
-                  {
-                      string temp = System.Environment.GetEnvironmentVariable("TMPDIR");
-                      if (string.IsNullOrEmpty(temp)) return;
-                      string marker = System.IO.Path.Combine(temp, "nocturne-menu-toggle");
-                      if (System.IO.File.Exists(marker))
-                      {
-                          System.IO.File.Delete(marker);
-                          ToggleRequest = true;
-                      }
-                  }
-                  catch (System.Exception e)
-                  {
-                      UnityEngine.Debug.LogError("[Nocturne] Android menu button bridge: " + e);
-                  }
-          #endif
-              }
-          """
-          if "PollAndroidToggle()" not in cs:
-              update_anchor = "    public void Update()\n    {"
-              if update_anchor not in cs:
-                  raise SystemExit("NocturneMenu.Update anchor missing")
-              cs = cs.replace(
-                  update_anchor,
-                  poll + "\n" + update_anchor + "\n        PollAndroidToggle();",
-                  1
-              )
-          elif "PollAndroidToggle();" not in cs:
-              cs = cs.replace(
-                  "    public void Update()\n    {",
-                  "    public void Update()\n    {\n        PollAndroidToggle();",
-                  1
-              )
-
-          java.write_text(js, encoding="utf-8")
-          menu.write_text(cs, encoding="utf-8")
-
-          assert "Nocturne Android menu button attached" in js
-          assert "attachNocturneButton(activity)" in js
-          assert "detachNocturneButton(activity)" in js
-          assert "PollAndroidToggle();" in cs
-          assert "ToggleRequest = true;" in cs
-          print("Installed native Android Nocturne button and verified its managed toggle bridge.")
-          PY
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -278,8 +85,10 @@ jobs:
           plugin = root / "Core/NocturnePlugin.cs"
           chat = root / "Chat/ChatPatches.cs"
           player_gfx = root / "Music/PlayerGfx.cs"
+          config = root / "Core/NocturneConfig.cs"
+          menu_button = root / "Menu/NocturneMenuButton.cs"
 
-          for p in (project, plugin, chat, player_gfx):
+          for p in (project, plugin, chat, player_gfx, config, menu_button):
               if not p.is_file():
                   raise SystemExit(f"Required upstream source missing: {p}")
 
@@ -367,6 +176,7 @@ jobs:
               r"            _components\.Add\(comp\);\n"
               r"    \}"
           )
+
           new_add = "\n".join([
               "    private void AddTracked<T>() where T : MonoBehaviour",
               "    {",
@@ -389,6 +199,7 @@ jobs:
               "        }",
               "    }"
           ])
+
           source, add_count = add_pattern.subn(lambda _match: new_add, source)
           if add_count != 1:
               raise SystemExit(f"Expected exactly one AddTracked<T> method, found {add_count}")
@@ -420,6 +231,30 @@ jobs:
           if "PlayerPoster.W" not in gfx_source:
               raise SystemExit("Expected PlayerPoster.W dependency was not found")
           player_gfx.write_text(gfx_source.replace("PlayerPoster.W", "300f"), encoding="utf-8")
+
+          # FIX 1: Override any previously saved false setting.
+          config_source = config.read_text(encoding="utf-8-sig")
+          config_anchor = '        MenuButtonY = config.Bind("QoL", "MenuButtonY", -1f, "Saved Y of the on-screen menu button (-1 = auto).");'
+          if config_source.count(config_anchor) != 1:
+              raise SystemExit("MenuButton config anchor not found")
+          config_source = config_source.replace(
+              config_anchor,
+              config_anchor + "\n        MenuButton.Value = true;",
+              1
+          )
+          config.write_text(config_source, encoding="utf-8")
+
+          # FIX 2: Remove the desktop HUD/main-menu visibility requirement.
+          button_source = menu_button.read_text(encoding="utf-8-sig")
+          visibility_anchor = "        return HudManager.InstanceExists || AtMainMenu();"
+          if button_source.count(visibility_anchor) != 1:
+              raise SystemExit("Menu button visibility anchor not found")
+          button_source = button_source.replace(
+              visibility_anchor,
+              "        return true;",
+              1
+          )
+          menu_button.write_text(button_source, encoding="utf-8")
 
           tree = ET.parse(project)
           xml = tree.getroot()
@@ -568,15 +403,6 @@ jobs:
         run: |
           chmod +x ./gradlew
           ./gradlew :fusionApp:assembleDebug --stacktrace
-
-      - name: Verify Android menu button build integration
-        shell: bash
-        run: |
-          set -euo pipefail
-          grep -q 'Nocturne Android menu button attached' fusionApp/src/main/java/dev/allofus/fusioncore/hooks/GameRuntime.java
-          grep -q 'PollAndroidToggle();' nocturne-src/src/Menu/NocturneMenu.cs
-          grep -q 'ToggleRequest = true;' nocturne-src/src/Menu/NocturneMenu.cs
-          echo "Native Android menu button and managed toggle bridge source checks passed."
 
       - name: Verify Nocturne is embedded in APK
         id: verify
