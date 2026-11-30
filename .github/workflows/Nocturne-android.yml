@@ -29,7 +29,8 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Checkout Nocturne source
-        run: git clone https://github.com/Veltrix-s/OnyxMenu.git nocturne-src
+        run: |
+          git clone https://github.com/Veltrix-s/OnyxMenu.git nocturne-src
           git -C nocturne-src checkout 7779298c15553baeabab95d8ab92b369d3a3af14
 
       - name: Set up Java 17
