@@ -149,11 +149,61 @@ jobs:
           PY
 
       - name: Build Nocturne plugin
+        shell: bash
         run: |
           set -euo pipefail
-          dotnet build nocturne-src/src/Nocturne.csproj \
-            --configuration Release \
-            --verbosity minimal
+          PROJECT="nocturne-src/src/Nocturne.csproj"
+
+          # Restore first so the Android GameLibs package is present locally.
+          dotnet restore "$PROJECT" --verbosity minimal
+
+          # Resolve upstream bare game-DLL references from the restored Android package.
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          package_root = Path.home() / ".nuget/packages/amongus.gamelibs.android"
+          if not package_root.is_dir():
+              raise SystemExit(f"Android GameLibs package not found: {package_root}")
+
+          dlls = {}
+          for path in package_root.rglob("*.dll"):
+              dlls.setdefault(path.name.lower(), path.resolve())
+
+          project = Path("nocturne-src/src/Nocturne.csproj")
+          tree = ET.parse(project)
+          root = tree.getroot()
+          if not dlls:
+              raise SystemExit(f"No DLLs found inside Android GameLibs package: {package_root}")
+
+          references = root.find("ItemGroup")
+          if references is None:
+              references = ET.SubElement(root, "ItemGroup")
+          existing = {
+              ref.attrib.get("Include", "").split(",")[0].strip().lower()
+              for group in root.findall("ItemGroup")
+              for ref in group.findall("Reference")
+          }
+          for filename, path in sorted(dlls.items()):
+              name = Path(filename).stem
+              if name.lower() in existing:
+                  for group in root.findall("ItemGroup"):
+                      for ref in group.findall("Reference"):
+                          if ref.attrib.get("Include", "").split(",")[0].strip().lower() == name.lower():
+                              hint = ref.find("HintPath")
+                              if hint is None:
+                                  hint = ET.SubElement(ref, "HintPath")
+                              hint.text = str(path)
+                  continue
+              ref = ET.SubElement(references, "Reference", {"Include": name})
+              ET.SubElement(ref, "HintPath").text = str(path)
+              ET.SubElement(ref, "Private").text = "false"
+          ET.indent(tree, space="  ")
+          tree.write(project, encoding="utf-8", xml_declaration=True)
+          print(f"Added/resolved {len(dlls)} Android game DLL references from NuGet package.")
+          PY
+
+          dotnet build "$PROJECT" --configuration Release --no-restore --verbosity minimal
           test -s "nocturne-src/src/bin/Release/net10.0/NocturneMenu.dll"
 
       - name: Embed Nocturne in FusionCore runtime
