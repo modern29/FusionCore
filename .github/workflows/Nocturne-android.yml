@@ -1,4 +1,4 @@
-name: Nocturne Android APK
+name: Nocturne Android APK (Menu Fix)
 
 on:
   workflow_dispatch:
@@ -26,6 +26,17 @@ jobs:
     steps:
       - name: Checkout FusionCore
         uses: actions/checkout@v4
+
+      # BootstrapActivity.java was accidentally overwritten with YAML in the repo.
+      # Restore the known-good Java source in the build workspace before Gradle compiles it.
+      - name: Restore Android BootstrapActivity source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show 9ab574aa8759c29b34a7a2ad1af5260237d52e0b:fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java > fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          grep -q 'configureRuntimeTempDirectory' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          echo "Restored known-good BootstrapActivity.java with app-private temp directory setup."
 
       - name: Extract supplied Android interop assemblies
         shell: bash
@@ -63,7 +74,7 @@ jobs:
           dotnet nuget add source https://api.nuget.org/v3/index.json --name nuget.org
           dotnet nuget add source https://nuget.bepinex.dev/v3/index.json --name bepinex
 
-      - name: Prepare Android-compatible Nocturne project
+      - name: Prepare Android-compatible Nocturne project and make menu initialization resilient
         shell: bash
         run: |
           set -euo pipefail
@@ -75,11 +86,9 @@ jobs:
           root = Path("nocturne-src/src")
           project = root / "Nocturne.csproj"
           plugin = root / "Core/NocturnePlugin.cs"
-          deps = root / "Core/NocturneDependencies.cs"
-          discord = root / "Extras/NocturneDiscordPresence.cs"
           chat = root / "Chat/ChatPatches.cs"
           player_gfx = root / "Music/PlayerGfx.cs"
-          for p in (project, plugin, deps, discord, chat, player_gfx):
+          for p in (project, plugin, chat, player_gfx):
               if not p.is_file():
                   raise SystemExit(f"Required upstream source missing: {p}")
 
@@ -88,22 +97,109 @@ jobs:
           if gate not in source:
               raise SystemExit("Expected Windows BepInProcess gate was not found")
           source = source.replace(gate + "\n", "", 1)
+
+          # The desktop dependency bootstrap extracts bundled Windows/WinRT DLLs.
           startup = "        NocturneDependencies.Setup();\n        Logger = Log;\n        NocturneDependencies.FlushLog();"
           if startup in source:
               source = source.replace(startup, "        Logger = Log;", 1)
+
+          # Set managed temp variables from the app-private TMPDIR established by BootstrapActivity.
+          temp_anchor = "        ErrLog.Start();\n\n        InstallHarmonyXNoiseFilter();"
+          temp_replacement = '''        ErrLog.Start();
+
+          // MonoMod/Harmony may otherwise resolve temp files to unwritable /data/.cache.
+          try
+          {
+              var androidTemp = System.Environment.GetEnvironmentVariable("TMPDIR");
+              if (!string.IsNullOrWhiteSpace(androidTemp))
+              {
+                  System.IO.Directory.CreateDirectory(androidTemp);
+                  System.Environment.SetEnvironmentVariable("TMPDIR", androidTemp);
+                  System.Environment.SetEnvironmentVariable("TMP", androidTemp);
+                  System.Environment.SetEnvironmentVariable("TEMP", androidTemp);
+                  Logger.LogInfo("Using app-private Android temp directory: " + androidTemp);
+              }
+              else
+              {
+                  Logger.LogWarning("TMPDIR was not provided by the Android bootstrap.");
+              }
+          }
+          catch (System.Exception tempError)
+          {
+              Logger.LogError("Could not prepare Android temp directory: " + tempError);
+          }
+
+          InstallHarmonyXNoiseFilter();'''
+          if temp_anchor not in source:
+              raise SystemExit("Expected plugin startup/temp anchor not found; refusing unsafe edit")
+          source = source.replace(temp_anchor, temp_replacement, 1)
+
+          # Harmony patching previously aborted Load() on Android before any menu components were added.
+          patch_block = "        InstallHarmonyXNoiseFilter();\n        _harmony.PatchAll(typeof(NocturnePlugin).Assembly);\n        _harmonyRef = _harmony;"
+          guarded_patch_block = '''        _harmonyRef = _harmony;
+          try
+          {
+              _harmony.PatchAll(typeof(NocturnePlugin).Assembly);
+              Logger.LogInfo("Nocturne Harmony patches applied.");
+          }
+          catch (System.Exception patchError)
+          {
+              Logger.LogError("Harmony patching failed on Android; continuing with Nocturne UI initialization: " + patchError);
+          }'''
+          if patch_block not in source:
+              raise SystemExit("Expected Harmony PatchAll block not found; refusing unsafe edit")
+          source = source.replace(patch_block, guarded_patch_block, 1)
+
+          # Isolate failures per component so one unsupported Android component cannot prevent
+          # NocturneMenu / NocturneHud / NocturneMenuButton from being attempted.
+          old_add = '''    private void AddTracked<T>() where T : MonoBehaviour
+          {
+              T comp = AddComponent<T>();
+              if (comp != null)
+                  _components.Add(comp);
+          }'''
+          new_add = '''    private void AddTracked<T>() where T : MonoBehaviour
+          {
+              try
+              {
+                  T comp = AddComponent<T>();
+                  if (comp != null)
+                  {
+                      _components.Add(comp);
+                      Logger?.LogInfo("Initialized Nocturne component: " + typeof(T).FullName);
+                  }
+                  else
+                  {
+                      Logger?.LogError("Nocturne component returned null: " + typeof(T).FullName);
+                  }
+              }
+              catch (System.Exception componentError)
+              {
+                  Logger?.LogError("Failed to initialize Nocturne component " + typeof(T).FullName + ": " + componentError);
+              }
+          }'''
+          if old_add not in source:
+              raise SystemExit("Expected AddTracked<T> method not found; refusing unsafe edit")
+          source = source.replace(old_add, new_add, 1)
+
+          # Exclude only the desktop music player and desktop Discord presence.
           for call in ("        AddTracked<NocturneMusicPlayer>();\n", "        AddTracked<NocturneDiscordPresence>();\n"):
               if call not in source:
                   raise SystemExit(f"Expected optional registration missing: {call.strip()}")
               source = source.replace(call, "", 1)
+
+          for call in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();"):
+              if call not in source:
+                  raise SystemExit(f"Required menu component registration missing: {call}")
           plugin.write_text(source, encoding="utf-8")
 
-          # Android TextBoxTMP does not expose caretPos or TMP caretPosition.
+          # Android TextBoxTMP does not expose the legacy caretPos property.
           chat_source = chat.read_text(encoding="utf-8-sig")
           if chat_source.count("box.caretPos") != 2:
               raise SystemExit("Expected exactly two legacy TextBoxTMP caretPos references")
           chat.write_text(chat_source.replace("box.caretPos", "cur.Length"), encoding="utf-8")
 
-          # PlayerGfx is shared UI/texture utility code stored in Music/. Keep it.
+          # PlayerGfx is shared UI/texture utility code; keep it while excluding the player.
           gfx_source = player_gfx.read_text(encoding="utf-8-sig")
           if "PlayerPoster.W" not in gfx_source:
               raise SystemExit("Expected PlayerPoster.W dependency was not found in PlayerGfx")
@@ -120,7 +216,6 @@ jobs:
                   node = ET.SubElement(pg, tag)
               node.text = value
 
-          # Remove desktop-only WinRT and NAudio embedded resources. Music player is excluded.
           for group in xml.findall("ItemGroup"):
               for item in list(group):
                   include = item.attrib.get("Include", "").replace("\\", "/").lower()
@@ -143,7 +238,7 @@ jobs:
                   xml.remove(target)
           ET.indent(tree, space="  ")
           tree.write(project, encoding="utf-8", xml_declaration=True)
-          print("Prepared Android project; desktop bundled DLL resources, music player, and desktop Discord presence excluded.")
+          print("Android source prepared; Nocturne menu registrations retained and individually logged.")
           PY
 
       - name: Restore and resolve Android interop references
@@ -215,7 +310,7 @@ jobs:
           chmod +x ./gradlew
           ./gradlew :fusionApp:assembleDebug --stacktrace
 
-      - name: Verify Nocturne is embedded in APK
+      - name: Verify Nocturne and repaired bootstrap are in APK
         id: verify
         run: |
           set -euo pipefail
