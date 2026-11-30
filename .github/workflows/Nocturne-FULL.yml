@@ -1,0 +1,123 @@
+name: Nocturne FULL Android Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  nocturne-full:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.x'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Extract and run the real Nocturne pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+          import subprocess
+
+          p = Path(".github/workflows/Nocturne-android.yml")
+          if not p.is_file():
+              raise SystemExit("FAIL: .github/workflows/Nocturne-android.yml was not found")
+
+          text = p.read_text(encoding="utf-8")
+          marker = '      run: "'
+
+          run_line = next(
+              (line for line in text.splitlines() if line.startswith(marker)),
+              None
+          )
+
+          if run_line is None:
+              raise SystemExit("FAIL: real Nocturne run block was not found")
+
+          payload = run_line[len(marker):]
+
+          if not payload.endswith('"'):
+              raise SystemExit("FAIL: Nocturne quoted run scalar is malformed")
+
+          payload = payload[:-1]
+
+          out = []
+          i = 0
+
+          while i < len(payload):
+              ch = payload[i]
+
+              if ch != '\\':
+                  out.append(ch)
+                  i += 1
+                  continue
+
+              if i + 1 >= len(payload):
+                  raise SystemExit("FAIL: dangling escape in Nocturne script")
+
+              esc = payload[i + 1]
+
+              if esc == 'n':
+                  out.append('\n')
+              elif esc == 'r':
+                  out.append('\r')
+              elif esc == 't':
+                  out.append('\t')
+              elif esc == '"':
+                  out.append('"')
+              elif esc == '\\':
+                  out.append('\\')
+              else:
+                  out.append('\\')
+                  out.append(esc)
+
+              i += 2
+
+          script = ''.join(out)
+
+          if not script.strip():
+              raise SystemExit("FAIL: extracted Nocturne script is empty")
+
+          Path("/tmp/nocturne-real.sh").write_text(script, encoding="utf-8")
+
+          print("OK: extracted real Nocturne script")
+          print("OK: executing real Nocturne pipeline")
+
+          subprocess.run(
+              ["bash", "-e", "-o", "pipefail", "/tmp/nocturne-real.sh"],
+              check=True
+          )
+
+          print("OK: real Nocturne pipeline completed")
+          PY
+
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "APK files produced:"
+          find . -type f -name '*.apk' -print
+          test -n "$(find . -type f -name '*.apk' -print -quit)"
+
+      - name: Upload FULL Nocturne APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-FULL-Android-APKs
+          path: |
+            **/*.apk
+          if-no-files-found: error
