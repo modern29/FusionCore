@@ -1,0 +1,104 @@
+name: Nocturne Android - YAML-safe full port build
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nocturne-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout FusionCore
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run original Nocturne pipeline without parsing its broken YAML
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import subprocess
+          import urllib.request
+
+          src = Path(".github/workflows/Nocturne-android.yml")
+          text = src.read_text(encoding="utf-8")
+
+          marker = '      run: "'
+          start = text.find(marker)
+          if start < 0:
+              raise SystemExit("FAIL: Nocturne build run block was not found")
+
+          start += len(marker)
+
+          # The original workflow stores the whole script as one YAML quoted
+          # scalar with literal \\n escapes. Find the closing quote immediately
+          # before the next step.
+          next_step = text.find("\n    - name:", start)
+          if next_step < 0:
+              raise SystemExit("FAIL: end of Nocturne build step was not found")
+
+          raw = text[start:next_step].rstrip()
+          if not raw.endswith('"'):
+              raise SystemExit("FAIL: malformed quoted Nocturne run block")
+
+          raw = raw[:-1]
+          lines = raw.splitlines()
+
+          # Remove YAML continuation indentation and decode only the escapes
+          # used by the existing workflow.
+          out = []
+          for i, line in enumerate(lines):
+              if i:
+                  line = line[8:] if line.startswith("        ") else line
+                  if line.startswith("\\"):
+                      line = line[1:]
+              out.append(line)
+
+          script = "\n".join(out)
+          script = script.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+
+          if not script.strip():
+              raise SystemExit("FAIL: extracted Nocturne script is empty")
+
+          Path("/tmp/nocturne-real.sh").write_text(script, encoding="utf-8")
+          print("OK: extracted the real Nocturne build script without PyYAML.")
+          subprocess.run(
+              ["bash", "-e", "-o", "pipefail", "/tmp/nocturne-real.sh"],
+              check=True
+          )
+          print("OK: Nocturne pipeline completed.")
+          PYTHON
+
+      - name: Verify and upload Nocturne APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          find . -type f -name '*.apk' -print
+          APK="$(find . -type f -name '*.apk' -print -quit)"
+          test -n "$APK" || { echo "FAIL: No APK was produced"; exit 1; }
+          echo "NOCTURNE_APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Upload Nocturne Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-FusionCore-Android-Full-Port
+          path: ${{ env.NOCTURNE_APK }}
+          if-no-files-found: error
