@@ -46,6 +46,8 @@ jobs:
 
       - name: Configure NuGet feeds
         run: |
+          dotnet nuget remove source nuget.org || true
+          dotnet nuget remove source bepinex || true
           dotnet nuget add source https://api.nuget.org/v3/index.json --name nuget.org
           dotnet nuget add source https://nuget.bepinex.dev/v3/index.json --name bepinex
 
@@ -68,20 +70,17 @@ jobs:
               if not p.is_file():
                   raise SystemExit(f"Required upstream source missing: {p}")
 
-          # Remove the Windows executable-name gate for Android discovery.
           text = plugin.read_text(encoding="utf-8-sig")
           gate = '[BepInProcess("Among Us.exe")]'
           if gate not in text:
               raise SystemExit("Expected BepInProcess gate not found; upstream source changed.")
           text = text.replace(gate + "\n", "", 1)
 
-          # Keep normal Nocturne initialization, but omit desktop-only embedded dependency extraction.
           startup = "        NocturneDependencies.Setup();\n        Logger = Log;\n        NocturneDependencies.FlushLog();"
           if startup not in text:
               raise SystemExit("Expected Nocturne initialization block not found.")
           text = text.replace(startup, "        Logger = Log;", 1)
 
-          # Keep the update checker and all other non-desktop components.
           for call in (
               "        AddTracked<NocturneMusicPlayer>();\n",
               "        AddTracked<NocturneDiscordPresence>();\n",
