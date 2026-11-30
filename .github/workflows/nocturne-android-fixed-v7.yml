@@ -1,0 +1,183 @@
+name: Nocturne Android - Full Port Build Fixed v7
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nocturne-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout FusionCore
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run the real Nocturne pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import subprocess
+
+          path = Path(".github/workflows/Nocturne-android.yml")
+          lines = path.read_text(encoding="utf-8").splitlines()
+
+          step_name = "Build consolidated Utility+ panel, host tools, role/ghost display, copy on leave; preserve DM and noclip"
+
+          step_index = next(
+              (i for i, line in enumerate(lines)
+               if line.strip() == f"- name: {step_name}"),
+              -1
+          )
+          if step_index < 0:
+              raise SystemExit("FAIL: real Nocturne build step was not found")
+
+          run_index = -1
+          for i in range(step_index + 1, len(lines)):
+              stripped = lines[i].lstrip()
+              if stripped.startswith("- name:"):
+                  break
+              if stripped.startswith("run:"):
+                  run_index = i
+                  break
+
+          if run_index < 0:
+              raise SystemExit("FAIL: real Nocturne run scalar was not found")
+
+          raw = lines[run_index].strip()
+          value = raw[4:].lstrip()
+
+          if value.startswith("|") or value.startswith(">"):
+              raise SystemExit(
+                  "FAIL: real Nocturne run block is multiline; wrapper requires the "
+                  "actual scalar format."
+              )
+
+          if not (value.startswith('"') and value.endswith('"')):
+              raise SystemExit(
+                  "FAIL: real Nocturne run value is not a complete double-quoted scalar"
+              )
+
+          encoded = value[1:-1]
+
+          # Decode YAML double-quoted escapes safely, including escaped
+          # newlines, quotes, backslashes, tabs, and Unicode escapes.
+          out = []
+          i = 0
+          simple = {
+              "0": "\0", "a": "\a", "b": "\b", "t": "\t",
+              "n": "\n", "v": "\v", "f": "\f", "r": "\r",
+              "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\",
+          }
+
+          while i < len(encoded):
+              if encoded[i] != "\\":
+                  out.append(encoded[i])
+                  i += 1
+                  continue
+
+              if i + 1 >= len(encoded):
+                  raise SystemExit("FAIL: dangling escape in Nocturne run scalar")
+
+              esc = encoded[i + 1]
+
+              if esc in simple:
+                  out.append(simple[esc])
+                  i += 2
+                  continue
+
+              if esc in ("x", "u", "U"):
+                  width = {"x": 2, "u": 4, "U": 8}[esc]
+                  digits = encoded[i + 2:i + 2 + width]
+                  if len(digits) != width:
+                      raise SystemExit("FAIL: incomplete Unicode escape in Nocturne run scalar")
+                  try:
+                      out.append(chr(int(digits, 16)))
+                  except ValueError:
+                      raise SystemExit("FAIL: invalid Unicode escape in Nocturne run scalar")
+                  i += 2 + width
+                  continue
+
+              # YAML permits escaped line breaks. Preserve the shell script
+              # correctly instead of treating them as literal backslash-n.
+              if esc == "\n":
+                  i += 2
+                  while i < len(encoded) and encoded[i] in " \t":
+                      i += 1
+                  continue
+
+              # Unknown escapes are retained literally so shell content is
+              # not silently modified.
+              out.append("\\")
+              out.append(esc)
+              i += 2
+
+          script = "".join(out)
+
+          if not script.strip():
+              raise SystemExit("FAIL: extracted Nocturne build script is empty")
+
+          if "PYTHON" not in script:
+              raise SystemExit(
+                  "FAIL: extracted script does not contain the expected PYTHON heredoc"
+              )
+
+          print("OK: found the real Nocturne build step.")
+          print("OK: decoded the complete Nocturne build script.")
+          print("OK: executing the real Nocturne patch/build pipeline...")
+
+          subprocess.run(
+              ["bash", "-e", "-o", "pipefail", "-c", script],
+              check=True
+          )
+
+          print("OK: Nocturne patch/build pipeline completed.")
+          PYTHON
+
+      - name: Verify Nocturne APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Searching for generated APK..."
+          find . -type f -name '*.apk' -print
+
+          APK="$(find fusionApp/build/outputs -type f -name '*.apk' -print -quit 2>/dev/null || true)"
+
+          if [ -z "$APK" ]; then
+            APK="$(find . -type f -name '*.apk' -print -quit)"
+          fi
+
+          if [ -z "$APK" ]; then
+            echo "FAIL: No APK was produced by the Nocturne pipeline."
+            exit 1
+          fi
+
+          echo "OK: Nocturne APK found at $APK"
+          echo "NOCTURNE_APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Upload Nocturne Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-FusionCore-Android-Full-Port
+          path: ${{ env.NOCTURNE_APK }}
+          if-no-files-found: error
