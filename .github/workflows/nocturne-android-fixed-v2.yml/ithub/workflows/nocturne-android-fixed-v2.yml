@@ -1,0 +1,96 @@
+name: Nocturne Android - Full Port Build Fixed
+
+'on':
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/Nocturne-android.yml'
+      - '.github/workflows/nocturne-android.yml'
+      - '.github/workflows/nocturne-android-fixed-v2.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  nocturne-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout FusionCore
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install PyYAML
+        run: python3 -m pip install --user PyYAML
+
+      - name: Run the existing full Nocturne patch/build pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import pathlib
+          import subprocess
+          import urllib.request
+          import yaml
+
+          # The repository's existing Nocturne workflow contains the complete
+          # recovered Nocturne patch set. We execute that pipeline directly
+          # instead of asserting source files that do not exist in the base tree.
+          url = "https://raw.githubusercontent.com/modern29/FusionCore/main/.github/workflows/Nocturne-android.yml"
+
+          with urllib.request.urlopen(url, timeout=60) as r:
+              wf = yaml.safe_load(r.read().decode("utf-8"))
+
+          steps = wf["jobs"]["android"]["steps"]
+
+          target = None
+          for step in steps:
+              name = step.get("name", "")
+              if name.startswith("Build consolidated Utility+ panel"):
+                  target = step
+                  break
+
+          if not target or "run" not in target:
+              raise SystemExit("Could not locate the full Nocturne patch/build step")
+
+          print("Found full Nocturne patch/build pipeline.")
+          subprocess.run(
+              ["bash", "-e", "-o", "pipefail", "-c", target["run"]],
+              check=True,
+          )
+          PY
+
+      - name: Locate Nocturne APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "APK files produced:"
+          find . -type f -name '*.apk' -print
+          APK="$(find fusionApp/build/outputs -type f -name '*.apk' -print -quit 2>/dev/null || true)"
+          if [ -z "$APK" ]; then
+            APK="$(find . -type f -name '*.apk' -print -quit)"
+          fi
+          test -n "$APK"
+          echo "NOCTURNE_APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Upload Nocturne Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-FusionCore-Android-Full-Port
+          path: ${{ env.NOCTURNE_APK }}
+          if-no-files-found: error
