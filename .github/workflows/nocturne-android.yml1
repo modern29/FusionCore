@@ -1,0 +1,164 @@
+name: Nocturne Android - Full FusionCore Port
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/nocturne-android.yml'
+      - 'LobbyGuardian/**'
+      - 'fusionApp/**'
+      - 'gradle/**'
+      - 'build.gradle*'
+      - 'settings.gradle*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-nocturne:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout FusionCore
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install build helpers
+        run: python3 -m pip install --user PyYAML
+
+      - name: Verify full Nocturne Android port
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f LobbyGuardian/Plugin/FeatureHubNocturnePort.cs
+          test -f fusionApp/src/main/java/dev/allofus/fusioncore/NocturnePortPanel.java
+
+          grep -q 'FeatureHubNocturnePort.Tick' \
+            LobbyGuardian/Plugin/LobbyGuardianPlugin.cs
+
+          grep -q 'NocturnePortPanel.chooseFollow' \
+            fusionApp/src/main/java/dev/allofus/fusioncore/FeatureHubPanel.java
+
+          grep -q 'NocturnePortPanel.symbols' \
+            fusionApp/src/main/java/dev/allofus/fusioncore/FeatureHubPanel.java
+
+          echo "Nocturne Android sources verified."
+
+      - name: Fix C# Path shadowing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("LobbyGuardian/Plugin/UtilityEnhancements.cs")
+          if p.exists():
+              s = p.read_text()
+              s = s.replace("Path.Combine(", "System.IO.Path.Combine(")
+              p.write_text(s)
+              print("UtilityEnhancements.cs patched.")
+          PY
+
+      - name: Restore LobbyGuardian plugin
+        run: dotnet restore LobbyGuardian/LobbyGuardian.Plugin.csproj
+
+      - name: Build full Nocturne plugin
+        run: |
+          dotnet build LobbyGuardian/LobbyGuardian.Plugin.csproj \
+            --configuration Release \
+            --no-restore
+
+      - name: Verify Nocturne plugin DLL
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f LobbyGuardian/bin/Release/net10.0/LobbyGuardian.Plugin.dll
+          echo "Nocturne plugin DLL built."
+
+      - name: Refresh Android BepInEx plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile
+          import os
+
+          asset = Path("fusionApp/src/main/assets/BepInEx-arm64.zip")
+          dll = Path("LobbyGuardian/bin/Release/net10.0/LobbyGuardian.Plugin.dll")
+
+          if not asset.is_file():
+              raise SystemExit("Missing BepInEx-arm64.zip")
+          if not dll.is_file():
+              raise SystemExit("Missing compiled LobbyGuardian plugin")
+
+          temp = asset.with_suffix(".nocturne.tmp.zip")
+
+          with zipfile.ZipFile(asset, "r") as src, \
+               zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED) as dst:
+
+              names = src.namelist()
+              core = next(
+                  (n[:-len("core/BepInEx.Core.dll")]
+                   for n in names if n.endswith("core/BepInEx.Core.dll")),
+                  None
+              )
+              if core is None:
+                  raise SystemExit("Could not locate BepInEx core directory")
+
+              target = core + "plugins/LobbyGuardian.Plugin.dll"
+
+              for info in src.infolist():
+                  if info.filename != target:
+                      dst.writestr(info, src.read(info.filename))
+
+              dst.write(dll, target)
+
+          os.replace(temp, asset)
+          print("Embedded Android plugin replaced with the full Nocturne build.")
+          PY
+
+      - name: Build Android APK
+        shell: bash
+        run: |
+          chmod +x gradlew
+          ./gradlew :fusionApp:assembleDebug --stacktrace
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh fusionApp/build/outputs/apk/debug/*.apk
+          test -n "$(find fusionApp/build/outputs/apk/debug -name '*.apk' -print -quit)"
+
+      - name: Upload Nocturne Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-FusionCore-Android-Full-Port
+          path: fusionApp/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload Nocturne plugin and diagnostics
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-FusionCore-Plugin-Diagnostics
+          path: |
+            LobbyGuardian/bin/Release/net10.0/LobbyGuardian.Plugin.dll
+            LobbyGuardian/Plugin/FeatureHubNocturnePort.cs
+            fusionApp/src/main/java/dev/allofus/fusioncore/NocturnePortPanel.java
+            fusionApp/src/main/java/dev/allofus/fusioncore/FeatureHubPanel.java
+          if-no-files-found: error
