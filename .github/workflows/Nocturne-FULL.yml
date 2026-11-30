@@ -6,6 +6,7 @@ on:
 jobs:
   nocturne-full:
     runs-on: ubuntu-latest
+    timeout-minutes: 75
 
     steps:
       - name: Checkout repository
@@ -15,15 +16,19 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
       - name: Set up .NET 10
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.x'
+          dotnet-version: "10.x"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Python YAML parser
+        shell: bash
+        run: python3 -m pip install --user PyYAML
 
       - name: Extract and run the real Nocturne pipeline
         shell: bash
@@ -33,74 +38,59 @@ jobs:
           python3 <<'PY'
           from pathlib import Path
           import subprocess
+          import yaml
 
-          p = Path(".github/workflows/Nocturne-android.yml")
-          if not p.is_file():
-              raise SystemExit("FAIL: .github/workflows/Nocturne-android.yml was not found")
+          workflow_path = Path(".github/workflows/Nocturne-android.yml")
 
-          text = p.read_text(encoding="utf-8")
-          marker = '      run: "'
+          if not workflow_path.is_file():
+              raise SystemExit(
+                  "FAIL: .github/workflows/Nocturne-android.yml was not found"
+              )
 
-          run_line = next(
-              (line for line in text.splitlines() if line.startswith(marker)),
-              None
+          with workflow_path.open("r", encoding="utf-8") as handle:
+              workflow = yaml.safe_load(handle)
+
+          jobs = workflow.get("jobs", {})
+          android_job = jobs.get("android")
+          if android_job is None:
+              raise SystemExit("FAIL: Nocturne-android.yml does not contain a jobs.android job")
+
+          steps = android_job.get("steps", [])
+          if not isinstance(steps, list):
+              raise SystemExit("FAIL: Nocturne-android.yml contains an invalid steps list")
+
+          real_step = next(
+              (
+                  step
+                  for step in steps
+                  if isinstance(step, dict)
+                  and "run" in step
+                  and str(step.get("name", "")).startswith(
+                      "Build consolidated Utility+"
+                  )
+              ),
+              None,
           )
 
-          if run_line is None:
-              raise SystemExit("FAIL: real Nocturne run block was not found")
+          if real_step is None:
+              raise SystemExit(
+                  "FAIL: the real Nocturne build step was not found"
+              )
 
-          payload = run_line[len(marker):]
+          script = real_step["run"]
 
-          if not payload.endswith('"'):
-              raise SystemExit("FAIL: Nocturne quoted run scalar is malformed")
-
-          payload = payload[:-1]
-
-          out = []
-          i = 0
-
-          while i < len(payload):
-              ch = payload[i]
-
-              if ch != '\\':
-                  out.append(ch)
-                  i += 1
-                  continue
-
-              if i + 1 >= len(payload):
-                  raise SystemExit("FAIL: dangling escape in Nocturne script")
-
-              esc = payload[i + 1]
-
-              if esc == 'n':
-                  out.append('\n')
-              elif esc == 'r':
-                  out.append('\r')
-              elif esc == 't':
-                  out.append('\t')
-              elif esc == '"':
-                  out.append('"')
-              elif esc == '\\':
-                  out.append('\\')
-              else:
-                  out.append('\\')
-                  out.append(esc)
-
-              i += 2
-
-          script = ''.join(out)
-
-          if not script.strip():
+          if not isinstance(script, str) or not script.strip():
               raise SystemExit("FAIL: extracted Nocturne script is empty")
 
-          Path("/tmp/nocturne-real.sh").write_text(script, encoding="utf-8")
+          script_path = Path("/tmp/nocturne-real.sh")
+          script_path.write_text(script, encoding="utf-8")
 
           print("OK: extracted real Nocturne script")
           print("OK: executing real Nocturne pipeline")
 
           subprocess.run(
-              ["bash", "-e", "-o", "pipefail", "/tmp/nocturne-real.sh"],
-              check=True
+              ["bash", "-e", "-o", "pipefail", str(script_path)],
+              check=True,
           )
 
           print("OK: real Nocturne pipeline completed")
@@ -111,8 +101,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "APK files produced:"
-          find . -type f -name '*.apk' -print
-          test -n "$(find . -type f -name '*.apk' -print -quit)"
+          find . -type f -name "*.apk" -print
+          test -n "$(find . -type f -name "*.apk" -print -quit)"
 
       - name: Upload FULL Nocturne APKs
         uses: actions/upload-artifact@v4
