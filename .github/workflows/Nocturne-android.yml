@@ -126,7 +126,7 @@ jobs:
                   include = item.attrib.get("Include", "").replace("\\", "/").lower()
                   if item.tag == "ProjectReference" and "winrt/" in include:
                       group.remove(item)
-                  elif item.tag == "EmbeddedResource" and any(x in include for x in ("winrt", "nocturnewinrt", "naudio")):
+                  elif item.tag == "EmbeddedResource" and (include.endswith(".dll") or any(x in include for x in ("winrt", "nocturnewinrt"))):
                       group.remove(item)
 
           android = ET.SubElement(xml, "ItemGroup")
@@ -143,7 +143,7 @@ jobs:
                   xml.remove(target)
           ET.indent(tree, space="  ")
           tree.write(project, encoding="utf-8", xml_declaration=True)
-          print("Prepared Android project; music player, NAudio resources, and desktop Discord presence excluded.")
+          print("Prepared Android project; desktop bundled DLL resources, music player, and desktop Discord presence excluded.")
           PY
 
       - name: Restore and resolve Android interop references
