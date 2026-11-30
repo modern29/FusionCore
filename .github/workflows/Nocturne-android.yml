@@ -1,30 +1,70 @@
-name: Nocturne FULL Android Build
+
+name: Nocturne Android Port (FusionCore)
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-  pull_request:
-  release:
+    inputs:
+      interop_zip_url:
+        description: "HTTPS URL to a ZIP containing Android BepInEx interop DLL files"
+        required: true
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
-  android:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout FusionCore
         uses: actions/checkout@v4
 
-      - name: Setup Java
-        uses: actions/setup-java@v5
+      - name: Set up Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Build consolidated Utility+ Nocturne
+      - name: Download Android interop archive
+        env:
+          INTEROP_URL: ${{ inputs.interop_zip_url }}
+          INTEROP_TOKEN: ${{ secrets.NOCTURNE_ANDROID_INTEROP_ZIP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INTEROP_TOKEN:-}" ]; then
+            curl -fL --retry 3 -H "Authorization: Bearer ${INTEROP_TOKEN}" "$INTEROP_URL" -o /tmp/android-interop.zip
+          else
+            curl -fL --retry 3 "$INTEROP_URL" -o /tmp/android-interop.zip
+          fi
+          mkdir -p /tmp/nocturne-interop
+          unzip -q /tmp/android-interop.zip -d /tmp/nocturne-interop
+
+      - name: Build Nocturne plugin
+        run: |
+          python3 scripts/build_nocturne_android.py \
+            --repo "$GITHUB_WORKSPACE" \
+            --interop "/tmp/nocturne-interop" \
+            --output "$GITHUB_WORKSPACE/dist"
+
+      - name: Build FusionCore APK
         run: |
           chmod +x ./gradlew
-          ./gradlew :fusionApp:assembleDebug --stacktrace
+          ./gradlew :fusionApp:assembleDebug
+
+      - name: Upload APK and Nocturne plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: nocturne-android-build
+          path: |
+            fusionApp/build/outputs/apk/debug/*.apk
+            dist/*
+          if-no-files-found: error
+          retention-days: 14
