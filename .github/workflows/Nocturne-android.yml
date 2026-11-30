@@ -97,11 +97,12 @@ jobs:
               source = source.replace(call, "", 1)
           plugin.write_text(source, encoding="utf-8")
 
-          # TextBoxTMP on the Android game build exposes TMP_InputField.caretPosition.
+          # Android TextBoxTMP does not expose caretPos or TMP caretPosition.
+          # Preserve chat paste/input compatibility by inserting at the end.
           chat_source = chat.read_text(encoding="utf-8-sig")
           if chat_source.count("box.caretPos") != 2:
               raise SystemExit("Expected exactly two legacy TextBoxTMP caretPos references")
-          chat.write_text(chat_source.replace("box.caretPos", "box.caretPosition"), encoding="utf-8")
+          chat.write_text(chat_source.replace("box.caretPos", "cur.Length"), encoding="utf-8")
 
           # PlayerGfx is shared UI/texture utility code stored in Music/. Keep it,
           # while excluding the actual music player implementation.
