@@ -1,0 +1,117 @@
+name: Nocturne Android - Full Port Build Fixed v5
+
+'on':
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/Nocturne-android.yml'
+      - '.github/workflows/nocturne-android-fixed-v5.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  nocturne-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout FusionCore
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run the real Nocturne pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import json
+          import re
+          import subprocess
+          import sys
+
+          path = Path(".github/workflows/Nocturne-android.yml")
+          workflow = path.read_text(encoding="utf-8")
+
+          step_name = "    - name: Build consolidated Utility+ panel, host tools, role/ghost display, copy on leave; preserve DM and noclip"
+          step_pos = workflow.find(step_name)
+          if step_pos < 0:
+              raise SystemExit("FAIL: real Nocturne build step was not found")
+
+          run_marker = '      run: "'
+          run_pos = workflow.find(run_marker, step_pos)
+          if run_pos < 0:
+              raise SystemExit("FAIL: real Nocturne run scalar was not found")
+
+          value_start = run_pos + len(run_marker)
+
+          # The workflow stores this run block as one YAML double-quoted
+          # scalar containing literal \\n escapes. Do NOT search for a
+          # hard-coded heredoc ending. Find the first unescaped quote that
+          # terminates the scalar and is followed by the next step/EOF.
+          tail = workflow[value_start:]
+          match = re.search(r'(?<!\\\\)"(?=\\n\\s*- name:|\\n\\s*[A-Za-z_][^:]*:|\\Z)', tail)
+          if not match:
+              raise SystemExit("FAIL: could not locate the closing quote of the Nocturne run scalar")
+
+          scalar = '"' + tail[:match.start()] + '"'
+
+          try:
+              script = json.loads(scalar)
+          except json.JSONDecodeError as exc:
+              raise SystemExit(
+                  f"FAIL: could not decode the Nocturne run scalar as a quoted string: {exc}"
+              )
+
+          if not isinstance(script, str) or "PYTHON" not in script:
+              raise SystemExit("FAIL: extracted Nocturne build script is invalid")
+
+          print("OK: extracted the complete Nocturne build script.")
+          print("OK: executing the real Nocturne patch/build pipeline...")
+          subprocess.run(
+              ["bash", "-e", "-o", "pipefail", "-c", script],
+              check=True
+          )
+          PYTHON
+
+      - name: Verify Nocturne APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Searching for generated APK..."
+          find . -type f -name '*.apk' -print
+
+          APK="$(find fusionApp/build/outputs -type f -name '*.apk' -print -quit 2>/dev/null || true)"
+          if [ -z "$APK" ]; then
+            APK="$(find . -type f -name '*.apk' -print -quit)"
+          fi
+
+          if [ -z "$APK" ]; then
+            echo "FAIL: No APK was produced by the Nocturne pipeline."
+            exit 1
+          fi
+
+          echo "OK: Nocturne APK found at $APK"
+          echo "NOCTURNE_APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Upload Nocturne Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-FusionCore-Android-Full-Port
+          path: ${{ env.NOCTURNE_APK }}
+          if-no-files-found: error
