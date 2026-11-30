@@ -1,0 +1,112 @@
+name: Nocturne Android - Full Port Build Fixed v8
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nocturne-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout FusionCore
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install PyYAML
+        shell: bash
+        run: python3 -m pip install --user PyYAML
+
+      - name: Run the real Nocturne pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import subprocess
+          import yaml
+
+          workflow = Path(".github/workflows/Nocturne-android.yml")
+
+          if not workflow.is_file():
+              raise SystemExit("FAIL: Nocturne-android.yml was not found")
+
+          with workflow.open("r", encoding="utf-8") as f:
+              data = yaml.safe_load(f)
+
+          steps = data["jobs"]["android"]["steps"]
+
+          target = next(
+              (
+                  step for step in steps
+                  if step.get("name") ==
+                  "Build consolidated Utility+ panel, host tools, role/ghost display, copy on leave; preserve DM and noclip"
+              ),
+              None
+          )
+
+          if target is None:
+              raise SystemExit("FAIL: real Nocturne build step was not found")
+
+          script = target.get("run")
+
+          if not isinstance(script, str) or not script.strip():
+              raise SystemExit("FAIL: real Nocturne build script was not found")
+
+          print("OK: parsed the real Nocturne workflow with PyYAML.")
+          print("OK: extracted the complete Nocturne build script.")
+          print("OK: executing the real Nocturne patch/build pipeline...")
+
+          subprocess.run(
+              ["bash", "-e", "-o", "pipefail", "-c", script],
+              check=True
+          )
+
+          print("OK: Nocturne patch/build pipeline completed.")
+          PYTHON
+
+      - name: Verify Nocturne APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Searching for generated APK..."
+          find . -type f -name '*.apk' -print
+
+          APK="$(find fusionApp/build/outputs -type f -name '*.apk' -print -quit 2>/dev/null || true)"
+
+          if [ -z "$APK" ]; then
+            APK="$(find . -type f -name '*.apk' -print -quit)"
+          fi
+
+          if [ -z "$APK" ]; then
+            echo "FAIL: No APK was produced by the Nocturne pipeline."
+            exit 1
+          fi
+
+          echo "OK: Nocturne APK found at $APK"
+          echo "NOCTURNE_APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Upload Nocturne Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-FusionCore-Android-Full-Port
+          path: ${{ env.NOCTURNE_APK }}
+          if-no-files-found: error
