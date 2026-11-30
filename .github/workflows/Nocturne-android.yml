@@ -1,4 +1,3 @@
-
 name: Nocturne Android APK (Menu Fix)
 
 on:
@@ -139,7 +138,7 @@ jobs:
               raise SystemExit("Expected plugin startup/temp anchor not found")
           source = source.replace(temp_anchor, temp_replacement, 1)
 
-          # FIX: match the PatchAll call independently of surrounding whitespace.
+          # Guard Harmony patching so a patch failure does not block menu initialization.
           patch_pattern = (
               r"(?m)^(?P<indent>[ \t]*)"
               r"_harmony\.PatchAll\(typeof\(NocturnePlugin\)\.Assembly\);[ \t]*$"
@@ -161,13 +160,10 @@ jobs:
               )
 
           source, patch_count = re.subn(patch_pattern, guard_patch, source)
-
           if patch_count != 1:
-              raise SystemExit(
-                  f"Expected exactly one Harmony PatchAll call, found {patch_count}"
-              )
+              raise SystemExit(f"Expected exactly one Harmony PatchAll call, found {patch_count}")
 
-          # Remove the original assignment if it remains after the guarded call.
+          # Remove the original Harmony reference assignment after the guarded call.
           source = re.sub(
               r"(?m)^([ \t]*)_harmonyRef = _harmony;\n(?=[ \t]*ApplyTelemetryPreference\(\);)",
               "",
@@ -175,38 +171,40 @@ jobs:
               count=1
           )
 
-          # Make component initialization independent so one failure doesn't stop the menu.
-          old_add = '''    private void AddTracked<T>() where T : MonoBehaviour
-          {
-              T comp = AddComponent<T>();
-              if (comp != null)
-                  _components.Add(comp);
-          }'''
-
-          new_add = '''    private void AddTracked<T>() where T : MonoBehaviour
-          {
-              try
-              {
-                  T comp = AddComponent<T>();
-                  if (comp != null)
-                  {
-                      _components.Add(comp);
-                      Logger?.LogInfo("Initialized Nocturne component: " + typeof(T).FullName);
-                  }
-                  else
-                  {
-                      Logger?.LogError("Nocturne component returned null: " + typeof(T).FullName);
-                  }
-              }
-              catch (System.Exception componentError)
-              {
-                  Logger?.LogError("Failed to initialize Nocturne component " + typeof(T).FullName + ": " + componentError);
-              }
-          }'''
-
-          if old_add not in source:
-              raise SystemExit("Expected AddTracked<T> method not found")
-          source = source.replace(old_add, new_add, 1)
+          # Replace AddTracked<T> by matching its C# structure, not whitespace-sensitive text.
+          add_pattern = re.compile(
+              r"(?ms)^    private void AddTracked<T>\(\) where T : MonoBehaviour\n"
+              r"    \{\n"
+              r"        T comp = AddComponent<T>\(\);\n"
+              r"        if \(comp != null\)\n"
+              r"            _components\.Add\(comp\);\n"
+              r"    \}"
+          )
+          new_add = "\n".join([
+              "    private void AddTracked<T>() where T : MonoBehaviour",
+              "    {",
+              "        try",
+              "        {",
+              "            T comp = AddComponent<T>();",
+              "            if (comp != null)",
+              "            {",
+              "                _components.Add(comp);",
+              "                Logger?.LogInfo(\"Initialized Nocturne component: \" + typeof(T).FullName);",
+              "            }",
+              "            else",
+              "            {",
+              "                Logger?.LogError(\"Nocturne component returned null: \" + typeof(T).FullName);",
+              "            }",
+              "        }",
+              "        catch (System.Exception componentError)",
+              "        {",
+              "            Logger?.LogError(\"Failed to initialize Nocturne component \" + typeof(T).FullName + \": \" + componentError);",
+              "        }",
+              "    }"
+          ])
+          source, add_count = add_pattern.subn(lambda _match: new_add, source)
+          if add_count != 1:
+              raise SystemExit(f"Expected exactly one AddTracked<T> method, found {add_count}")
 
           # Exclude desktop-only music and Discord components.
           for call in (
