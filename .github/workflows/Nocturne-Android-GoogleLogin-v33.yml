@@ -1,3 +1,4 @@
+
 name: Port LobbyGuardian v3.3 Google Login to Nocturne
 
 on:
@@ -280,7 +281,7 @@ jobs:
           )
           source = source.replace(
               '"LobbyGuardian login logic ported": "NocturneGoogleMergeLogin.Tick();" in login and "consumePendingUrl" in login,',
-              '"LobbyGuardian v3.3 login logic": "NocturneGoogleMergeLogin.Tick();" in login and "LOBBYGUARDIAN_PENDING_LOGIN" in login and "NocturneGoogleMergeLogin.Tick();" in runner,'
+              '"LobbyGuardian v3.3 login logic": bool(re.search(r"\bstatic\s+void\s+Tick\s*\(", login)) and "LOBBYGUARDIAN_PENDING_LOGIN" in login and runner.count("NocturneGoogleMergeLogin.Tick();") == 1,'
           )
           source = source.replace(
               '"Auth bridge persists across activity/process boundaries": "TMPDIR" in auth_bridge and "Files.readAllBytes" in auth_bridge and "consumePendingUrl" in auth_bridge,',
