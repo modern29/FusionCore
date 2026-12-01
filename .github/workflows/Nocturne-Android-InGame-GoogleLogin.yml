@@ -27,9 +27,21 @@ jobs:
       TARGET_WORKFLOW_FILE: Nocturne-Android-FreeChat-GoogleMerge-Fixed.yml
 
     steps:
+      - name: Verify workflow-capable token is configured
+        env:
+          WORKFLOW_PAT: ${{ secrets.WORKFLOW_PAT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${WORKFLOW_PAT}" ]]; then
+            echo "::error::Create the repository Actions secret WORKFLOW_PAT using a token with Workflows and Contents write access."
+            exit 1
+          fi
+
       - name: Check out FusionCore
         uses: actions/checkout@v4
         with:
+          token: ${{ secrets.WORKFLOW_PAT }}
           ref: ${{ github.ref_name }}
           fetch-depth: 0
 
@@ -105,7 +117,7 @@ jobs:
 
       - name: Start the existing Nocturne Android APK build
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.WORKFLOW_PAT }}
         shell: bash
         run: |
           set -euo pipefail
