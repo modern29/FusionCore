@@ -952,7 +952,7 @@ jobs:
               "Android bridge tracked": plugin.count("AddTracked<NocturneAndroidBridge>();") == 1,
               "Bridge registration before gate": plugin.index("AddTracked<NocturneAndroidBridge>();") < plugin.index("NocturneGate.Init();"),
               "Google Merge login runner registered": plugin.count("AddTracked<NocturneGoogleMergeLoginRunner>();") == 1,
-              "LobbyGuardian v3.3 login logic": "NocturneGoogleMergeLogin.Tick();" in login and "LOBBYGUARDIAN_PENDING_LOGIN" in login and "NocturneGoogleMergeLogin.Tick();" in runner,
+              "LobbyGuardian v3.3 login logic": bool(re.search(r"static\s+void\s+Tick\s*\(", login)) and "LOBBYGUARDIAN_PENDING_LOGIN" in login and runner.count("NocturneGoogleMergeLogin.Tick();") == 1,
               "v3.3 Android one-use bridge": "setPendingUrl" in auth_bridge,
               "Launcher Paste & Use control": "Paste & Use Link" in selector and "LobbyGuardianAuthBridge.setPendingUrl(value);" in selector,
               "Original Nocturne menu retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
