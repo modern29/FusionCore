@@ -224,13 +224,13 @@ jobs:
                       raise SystemExit("A required verification anchor was missing; refusing to commit a partial workflow edit")
                   text = text.replace(needle, needle + "\n" + addition, 1)
 
-          legacy_summary = '              "Google Merge: LobbyGuardian v3.1 GoogleMergeLogin port + in-memory Android clipboard handoff",'
+          legacy_summary = '              "Google Merge: LobbyGuardian v3.1 login runner + private TMPDIR handoff + foreground clipboard intake",'
           updated_summary = '              "Google Merge: LobbyGuardian v3.1 login runner + private TMPDIR handoff + foreground clipboard intake",'
           if legacy_summary in text:
               text = text.replace(legacy_summary, updated_summary, 1)
           elif updated_summary not in text:
               raise SystemExit("Google login summary report anchor was missing")
-          old_report = '              "Google Merge validation: HTTPS accounts.innersloth.com URL only; token remains in memory",'
+          old_report = '              "Google Merge validation: HTTPS official Google link; one-time private app TMPDIR/clipboard handoff; no token in build logs or embedded workflow",'
           new_report = '              "Google Merge validation: HTTPS official Google link; one-time private TMPDIR/clipboard handoff; no token in build logs or embedded workflow",'
           if old_report in text:
               text = text.replace(old_report, new_report, 1)
