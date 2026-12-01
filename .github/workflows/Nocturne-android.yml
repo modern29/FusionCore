@@ -797,10 +797,14 @@ jobs:
           import sys
           from pathlib import Path
           data = Path(sys.argv[1]).read_bytes()
-          for token in (b"NocturneAndroidBridge", b"nocturne-menu-toggle"):
+          checks = {
+              "NocturneAndroidBridge": b"NocturneAndroidBridge",
+              "nocturne-menu-toggle": "nocturne-menu-toggle".encode("utf-16le"),
+          }
+          for label, token in checks.items():
               if token not in data:
-                  raise SystemExit(f"Managed bridge metadata/string missing from compiled assembly: {token!r}")
-          print("Compiled NocturneMenu.dll contains NocturneAndroidBridge and the marker filename.")
+                  raise SystemExit(f"Managed bridge metadata/string missing from compiled assembly: {label}")
+          print("Compiled NocturneMenu.dll contains the Android bridge and marker filename.")
           PY
 
       - name: Embed Nocturne in FusionCore runtime
@@ -832,7 +836,8 @@ jobs:
               if entry not in check.namelist():
                   raise SystemExit("Nocturne plugin failed runtime ZIP verification")
               data = check.read(entry)
-              if b"NocturneAndroidBridge" not in data or b"nocturne-menu-toggle" not in data:
+              marker_utf16 = "nocturne-menu-toggle".encode("utf-16le")
+              if b"NocturneAndroidBridge" not in data or marker_utf16 not in data:
                   raise SystemExit("Managed bridge is not present in embedded Nocturne assembly")
           print("Embedded NocturneMenu.dll including NocturneAndroidBridge.")
           PY
@@ -881,9 +886,13 @@ jobs:
                   raise SystemExit("NocturneMenu.dll is missing from embedded BepInEx runtime")
               plugin_bytes = runtime.read(plugin_entry)
 
-          for token in (b"NocturneAndroidBridge", b"nocturne-menu-toggle"):
+          checks = {
+              "NocturneAndroidBridge": b"NocturneAndroidBridge",
+              "nocturne-menu-toggle": "nocturne-menu-toggle".encode("utf-16le"),
+          }
+          for label, token in checks.items():
               if token not in plugin_bytes:
-                  raise SystemExit(f"Embedded managed assembly is missing {token!r}")
+                  raise SystemExit(f"Embedded managed assembly is missing {label}")
 
           overlay_descriptor = b"Ldev/allofus/fusioncore/hooks/NocturneAndroidOverlay;"
           runtime_descriptor = b"Ldev/allofus/fusioncore/hooks/GameRuntime;"
