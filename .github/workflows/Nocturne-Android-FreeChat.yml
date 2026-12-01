@@ -735,7 +735,7 @@ jobs:
           {
           try
           {
-          using var bridge = new AndroidJavaClass("dev.allofus.fusioncore.LobbyGuardianAuthBridge");
+          var bridge = new AndroidJavaClass("dev.allofus.fusioncore.LobbyGuardianAuthBridge");
           return bridge.CallStatic<string>("consumePendingUrl") ?? string.Empty;
           }
           catch (Exception error)
