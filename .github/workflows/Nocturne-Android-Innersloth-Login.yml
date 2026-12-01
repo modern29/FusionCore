@@ -616,49 +616,6 @@ jobs:
           print("PASS: clipboard/input accepts only HTTPS accounts.innersloth.com links with a token query.")
           PY
 
-      - name: Verify launcher and game login wiring before compilation
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          selector = Path("fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java").read_text(encoding="utf-8")
-          auth = Path("fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java").read_text(encoding="utf-8")
-          login = Path("nocturne-src/src/Core/NocturneGoogleMergeLogin.cs").read_text(encoding="utf-8-sig")
-          runner = Path("nocturne-src/src/Core/NocturneGoogleMergeLoginRunner.cs").read_text(encoding="utf-8-sig")
-          plugin = Path("nocturne-src/src/Core/NocturnePlugin.cs").read_text(encoding="utf-8-sig")
-          managed_bridge = Path("nocturne-src/src/Core/NocturneAndroidBridge.cs").read_text(encoding="utf-8-sig")
-          overlay = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/NocturneAndroidOverlay.java").read_text(encoding="utf-8")
-          runtime = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/GameRuntime.java").read_text(encoding="utf-8")
-          bootstrap = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java").read_text(encoding="utf-8")
-
-          checks = {
-              "Visible paste button is created in SelectorActivity": "Paste & Use Link" in selector and "installInnerslothSignInPasteControl((ViewGroup) root);" in selector,
-              "Legacy off-layout button removed": "mergeButton.setOnClickListener" not in selector and selector.count("Paste & Use Link") == 1,
-              "Clipboard and manual field both supported": "ClipboardManager" in selector and "Paste Innersloth sign-in link" in selector,
-              "Official HTTPS host validated": '"accounts.innersloth.com".equalsIgnoreCase(uri.getHost())' in selector,
-              "Token query required": 'uri.getQueryParameter("token")' in selector,
-              "Launcher sends URL to v3.3 bridge": "LobbyGuardianAuthBridge.setPendingUrl(value);" in selector and "setPendingUrl(String" in auth,
-              "v3.3 one-use pending handoff": "LOBBYGUARDIAN_PENDING_LOGIN" in login and "EmptyJniArgumentArray" not in login,
-              "Unity runner calls Tick once": runner.count("NocturneGoogleMergeLogin.Tick();") == 1,
-              "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1,
-              "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
-              "Android native button writes to TMPDIR": 'Os.getenv("TMPDIR")' in overlay and 'new File(tempPath, MARKER)' in overlay,
-              "Managed bridge reads same TMPDIR marker": 'Environment.GetEnvironmentVariable("TMPDIR")' in managed_bridge and '"nocturne-menu-toggle"' in managed_bridge,
-              "Bootstrap configures app-private TMPDIR": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap and 'Os.setenv("TMPDIR", path, true)' in bootstrap,
-              "GameRuntime attaches/detaches overlay": "NocturneAndroidOverlay.attach(activity);" in runtime and "NocturneAndroidOverlay.detach(activity);" in runtime,
-              "Harmony patches isolated per type": "_harmony.PatchAll(patchType);" in plugin and "Skipped incompatible Harmony patch type" in plugin,
-          }
-          for label, passed in checks.items():
-              print(("PASS: " if passed else "FAIL: ") + label)
-          failed = [label for label, passed in checks.items() if not passed]
-          if failed:
-              raise SystemExit("Login wiring verification failed: " + ", ".join(failed))
-          print("All launcher-to-plugin login wiring checks passed.")
-          PY
-
       - name: Restore and resolve Android interop references
         shell: bash
         run: |
@@ -921,6 +878,49 @@ jobs:
           if "NocturneAndroidOverlay.detach(activity)" not in final_source:
               raise SystemExit("Native menu detach hook was not installed")
           print("Installed native Android Nocturne menu button and lifecycle hooks.")
+          PY
+
+      - name: Verify launcher and game login wiring before compilation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          selector = Path("fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java").read_text(encoding="utf-8")
+          auth = Path("fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java").read_text(encoding="utf-8")
+          login = Path("nocturne-src/src/Core/NocturneGoogleMergeLogin.cs").read_text(encoding="utf-8-sig")
+          runner = Path("nocturne-src/src/Core/NocturneGoogleMergeLoginRunner.cs").read_text(encoding="utf-8-sig")
+          plugin = Path("nocturne-src/src/Core/NocturnePlugin.cs").read_text(encoding="utf-8-sig")
+          managed_bridge = Path("nocturne-src/src/Core/NocturneAndroidBridge.cs").read_text(encoding="utf-8-sig")
+          overlay = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/NocturneAndroidOverlay.java").read_text(encoding="utf-8")
+          runtime = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/GameRuntime.java").read_text(encoding="utf-8")
+          bootstrap = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java").read_text(encoding="utf-8")
+
+          checks = {
+              "Visible paste button is created in SelectorActivity": "Paste & Use Link" in selector and "installInnerslothSignInPasteControl((ViewGroup) root);" in selector,
+              "Legacy off-layout button removed": "mergeButton.setOnClickListener" not in selector and selector.count("Paste & Use Link") == 1,
+              "Clipboard and manual field both supported": "ClipboardManager" in selector and "Paste Innersloth sign-in link" in selector,
+              "Official HTTPS host validated": '"accounts.innersloth.com".equalsIgnoreCase(uri.getHost())' in selector,
+              "Token query required": 'uri.getQueryParameter("token")' in selector,
+              "Launcher sends URL to v3.3 bridge": "LobbyGuardianAuthBridge.setPendingUrl(value);" in selector and "setPendingUrl(String" in auth,
+              "v3.3 one-use pending handoff": "LOBBYGUARDIAN_PENDING_LOGIN" in login and "EmptyJniArgumentArray" not in login,
+              "Unity runner calls Tick once": runner.count("NocturneGoogleMergeLogin.Tick();") == 1,
+              "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1,
+              "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
+              "Android native button writes to TMPDIR": 'Os.getenv("TMPDIR")' in overlay and 'new File(tempPath, MARKER)' in overlay,
+              "Managed bridge reads same TMPDIR marker": 'Environment.GetEnvironmentVariable("TMPDIR")' in managed_bridge and '"nocturne-menu-toggle"' in managed_bridge,
+              "Bootstrap configures app-private TMPDIR": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap and 'Os.setenv("TMPDIR", path, true)' in bootstrap,
+              "GameRuntime attaches/detaches overlay": "NocturneAndroidOverlay.attach(activity);" in runtime and "NocturneAndroidOverlay.detach(activity);" in runtime,
+              "Harmony patches isolated per type": "_harmony.PatchAll(patchType);" in plugin and "Skipped incompatible Harmony patch type" in plugin,
+          }
+          for label, passed in checks.items():
+              print(("PASS: " if passed else "FAIL: ") + label)
+          failed = [label for label, passed in checks.items() if not passed]
+          if failed:
+              raise SystemExit("Login wiring verification failed: " + ", ".join(failed))
+          print("All launcher-to-plugin login wiring checks passed.")
           PY
 
       - name: Use preinstalled Java toolchain in CI
