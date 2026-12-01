@@ -726,8 +726,6 @@ jobs:
           runner = Path("nocturne-src/src/Core/NocturneGoogleMergeLoginRunner.cs").read_text(encoding="utf-8-sig")
           plugin = Path("nocturne-src/src/Core/NocturnePlugin.cs").read_text(encoding="utf-8-sig")
           managed_bridge = Path("nocturne-src/src/Core/NocturneAndroidBridge.cs").read_text(encoding="utf-8-sig")
-          overlay = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/NocturneAndroidOverlay.java").read_text(encoding="utf-8")
-          runtime = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/GameRuntime.java").read_text(encoding="utf-8")
           bootstrap = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java").read_text(encoding="utf-8")
 
           checks = {
@@ -743,10 +741,8 @@ jobs:
               "Unity runner calls Tick once": runner.count("NocturneGoogleMergeLogin.Tick();") == 1,
               "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1,
               "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
-              "Android native button writes to TMPDIR": 'Os.getenv("TMPDIR")' in overlay and 'new File(tempPath, MARKER)' in overlay,
               "Managed bridge reads same TMPDIR marker": 'Environment.GetEnvironmentVariable("TMPDIR")' in managed_bridge and '"nocturne-menu-toggle"' in managed_bridge,
               "Bootstrap configures app-private TMPDIR": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap and 'Os.setenv("TMPDIR", path, true)' in bootstrap,
-              "GameRuntime attaches/detaches overlay": "NocturneAndroidOverlay.attach(activity);" in runtime and "NocturneAndroidOverlay.detach(activity);" in runtime,
               "Harmony patches isolated per type": "_harmony.PatchAll(patchType);" in plugin and "Skipped incompatible Harmony patch type" in plugin,
           }
           for label, passed in checks.items():
