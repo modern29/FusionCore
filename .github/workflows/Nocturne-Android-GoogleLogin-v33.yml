@@ -67,7 +67,7 @@ jobs:
           source = target.read_text(encoding="utf-8")
 
           # This is the actual step name in the pinned baseline workflow.
-          bridge_marker = "      - name: Add safe persistent handoff and foreground clipboard intake"
+          bridge_marker = "      - name: Make Google Merge handoff persistent across Android activity/process boundaries"
           verify_marker = "      - name: Verify source patches before compiling"
           if source.count(bridge_marker) != 1 or source.count(verify_marker) != 1:
               raise SystemExit(
