@@ -909,7 +909,7 @@ jobs:
               "Unity runner calls Tick once": runner.count("NocturneGoogleMergeLogin.Tick();") == 1,
               "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1,
               "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
-              "Android native button writes to TMPDIR": 'Os.getenv("TMPDIR")' in overlay and 'new File(tempPath, MARKER)' in overlay,
+              "Android native button writes to TMPDIR": 'Os.getenv("TMPDIR")' in overlay and 'new File(runtimeRoot, MARKER)' in overlay,
               "Managed bridge reads same TMPDIR marker": 'Environment.GetEnvironmentVariable("TMPDIR")' in managed_bridge and '"nocturne-menu-toggle"' in managed_bridge,
               "Bootstrap configures app-private TMPDIR": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap and 'Os.setenv("TMPDIR", path, true)' in bootstrap,
               "GameRuntime attaches/detaches overlay": "NocturneAndroidOverlay.attach(activity);" in runtime and "NocturneAndroidOverlay.detach(activity);" in runtime,
