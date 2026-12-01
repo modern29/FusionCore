@@ -1,0 +1,116 @@
+name: Enable Nocturne In-Game Google Login and Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_libs_version:
+        description: "BepInEx version used by the Android runtime"
+        required: true
+        default: "6.0.0-be.788"
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: nocturne-google-login-patch-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  patch-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GAME_LIBS_VERSION: ${{ inputs.game_libs_version || '6.0.0-be.788' }}
+      TARGET_WORKFLOW: .github/workflows/Nocturne-Android-FreeChat-GoogleMerge-Fixed.yml
+      TARGET_WORKFLOW_FILE: Nocturne-Android-FreeChat-GoogleMerge-Fixed.yml
+
+    steps:
+      - name: Check out FusionCore
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Patch the existing Google login bridge without replacing other features
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path(".github/workflows/Nocturne-Android-FreeChat-GoogleMerge-Fixed.yml")
+          if not path.is_file():
+              raise SystemExit(f"Required existing build workflow was not found: {path}")
+          text = path.read_text(encoding="utf-8")
+          old_marker = "      - name: Make Google Merge handoff persistent across Android activity/process boundaries"
+          new_marker = "      - name: Add persistent handoff and in-game clipboard intake for Google login"
+          end_marker = "      - name: Verify source patches before compiling"
+          if new_marker not in text:
+              start = text.find(old_marker)
+              end = text.find(end_marker, start + len(old_marker))
+              if start < 0 or end < 0 or text.find(old_marker, start + 1) >= 0:
+                  raise SystemExit("Could not uniquely locate the original Google Merge handoff step; no files changed")
+              replacement = '      - name: Add persistent handoff and in-game clipboard intake for Google login\n        shell: bash\n        run: |\n          set -euo pipefail\n          python3 - <<\'PYTHON\'\n          from pathlib import Path\n\n          bridge = Path("fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java")\n          bridge.parent.mkdir(parents=True, exist_ok=True)\n          bridge_source = \'package dev.allofus.fusioncore;\\n\\nimport android.app.Activity;\\nimport android.content.ClipData;\\nimport android.content.ClipboardManager;\\nimport android.content.Context;\\nimport android.net.Uri;\\nimport java.io.File;\\nimport java.nio.charset.StandardCharsets;\\nimport java.security.MessageDigest;\\n\\n/** One-time handoff of an official Innersloth Google login URL to the game. */\\npublic final class LobbyGuardianAuthBridge {\\n    private static final String FILE_NAME = "lobbyguardian-google-merge.url";\\n    private static String lastClipboardFingerprint = "";\\n\\n    private LobbyGuardianAuthBridge() { }\\n\\n    private static File getPendingFile() {\\n        String temp = System.getenv("TMPDIR");\\n        if (temp == null || temp.trim().isEmpty()) return null;\\n        return new File(temp, FILE_NAME);\\n    }\\n\\n    private static boolean isOfficialGoogleLink(String raw) {\\n        if (raw == null || raw.length() < 25 || raw.length() > 8192) return false;\\n        try {\\n            Uri uri = Uri.parse(raw.trim());\\n            return "https".equalsIgnoreCase(uri.getScheme())\\n                && "accounts.innersloth.com".equalsIgnoreCase(uri.getHost())\\n                && "google".equalsIgnoreCase(uri.getQueryParameter("store"))\\n                && uri.getQueryParameter("token") != null\\n                && !uri.getQueryParameter("token").isEmpty();\\n        } catch (RuntimeException ignored) {\\n            return false;\\n        }\\n    }\\n\\n    public static synchronized void setPendingUrl(String url) {\\n        if (!isOfficialGoogleLink(url))\\n            throw new IllegalArgumentException("Use a valid official Innersloth Google login link");\\n        File file = getPendingFile();\\n        if (file == null) throw new IllegalStateException("TMPDIR is unavailable");\\n        try {\\n            File parent = file.getParentFile();\\n            if (parent != null) parent.mkdirs();\\n            try (java.io.FileOutputStream out = new java.io.FileOutputStream(file, false)) {\\n                out.write(url.trim().getBytes(StandardCharsets.UTF_8));\\n                out.flush();\\n                out.getFD().sync();\\n            }\\n        } catch (Exception error) {\\n            throw new IllegalStateException("Unable to hand off Google login link", error);\\n        }\\n    }\\n\\n    /** Called by the Unity runner; checks launcher handoff, then the game\\\'s clipboard. */\\n    public static synchronized String consumePendingUrl() {\\n        File file = getPendingFile();\\n        if (file != null && file.isFile()) {\\n            try {\\n                byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());\\n                java.nio.file.Files.deleteIfExists(file.toPath());\\n                String value = new String(bytes, StandardCharsets.UTF_8).trim();\\n                if (isOfficialGoogleLink(value)) return value;\\n            } catch (Exception ignored) { }\\n        }\\n        return readClipboardUrl();\\n    }\\n\\n    /** Reads only while Among Us is the foreground Unity activity. */\\n    private static String readClipboardUrl() {\\n        try {\\n            Class<?> unityPlayer = Class.forName("com.unity3d.player.UnityPlayer");\\n            Object current = unityPlayer.getField("currentActivity").get(null);\\n            if (!(current instanceof Activity)) return "";\\n            Activity activity = (Activity) current;\\n            if (activity.isFinishing() || activity.isDestroyed()) return "";\\n\\n            ClipboardManager clipboard =\\n                (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);\\n            if (clipboard == null || !clipboard.hasPrimaryClip()) return "";\\n            ClipData clip = clipboard.getPrimaryClip();\\n            if (clip == null || clip.getItemCount() == 0) return "";\\n            CharSequence copied = clip.getItemAt(0).coerceToText(activity);\\n            String link = copied == null ? "" : copied.toString().trim();\\n            if (!isOfficialGoogleLink(link)) return "";\\n\\n            String fingerprint = sha256(link);\\n            if (fingerprint.isEmpty() || fingerprint.equals(lastClipboardFingerprint)) return "";\\n            lastClipboardFingerprint = fingerprint;\\n            return link;\\n        } catch (Exception ignored) {\\n            return "";\\n        }\\n    }\\n\\n    private static String sha256(String value) {\\n        try {\\n            byte[] digest = MessageDigest.getInstance("SHA-256")\\n                .digest(value.getBytes(StandardCharsets.UTF_8));\\n            char[] hex = new char[digest.length * 2];\\n            final char[] digits = "0123456789abcdef".toCharArray();\\n            for (int i = 0; i < digest.length; i++) {\\n                int b = digest[i] & 0xff;\\n                hex[i * 2] = digits[b >>> 4];\\n                hex[i * 2 + 1] = digits[b & 0x0f];\\n            }\\n            return new String(hex);\\n        } catch (Exception ignored) {\\n            return "";\\n        }\\n    }\\n\\n    public static synchronized void clear() {\\n        File file = getPendingFile();\\n        if (file != null) {\\n            try { java.nio.file.Files.deleteIfExists(file.toPath()); }\\n            catch (Exception ignored) { }\\n        }\\n        lastClipboardFingerprint = "";\\n    }\\n}\\n\'\n          bridge.write_text(bridge_source, encoding="utf-8")\n\n          selector = Path("fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java").read_text(encoding="utf-8")\n          if "LobbyGuardianAuthBridge.setPendingUrl(value);" not in selector:\n              raise SystemExit("The existing launcher handoff call is missing")\n          if "accounts.innersloth.com" not in selector:\n              raise SystemExit("The existing official-host validation is missing")\n          print("Installed Google login bridge: persistent launcher handoff plus direct foreground-game clipboard intake.")\n          PYTHON\n'
+              text = text[:start] + replacement + text[end:]
+
+          checks = [
+              (
+                  '              "Auth bridge persists across activity/process boundaries": "TMPDIR" in auth_bridge and "Files.readAllBytes" in auth_bridge and "consumePendingUrl" in auth_bridge,',
+                  '              "In-game Google clipboard intake": "readClipboardUrl()" in auth_bridge and "UnityPlayer" in auth_bridge and "ClipboardManager" in auth_bridge,',
+              ),
+          ]
+          for needle, addition in checks:
+              if addition not in text:
+                  if needle not in text:
+                      raise SystemExit("A required verification anchor was missing; refusing to commit a partial workflow edit")
+                  text = text.replace(needle, needle + "\n" + addition, 1)
+
+          legacy_summary = '              "Google Merge: LobbyGuardian v3.1 GoogleMergeLogin port + in-memory Android clipboard handoff",'
+          updated_summary = '              "Google Merge: LobbyGuardian v3.1 login runner + private TMPDIR handoff + foreground clipboard intake",'
+          if legacy_summary in text:
+              text = text.replace(legacy_summary, updated_summary, 1)
+          elif updated_summary not in text:
+              raise SystemExit("Google login summary report anchor was missing")
+          old_report = '              "Google Merge validation: HTTPS accounts.innersloth.com URL only; token remains in memory",'
+          new_report = '              "Google Merge validation: HTTPS official Google link; one-time private app TMPDIR/clipboard handoff; no token in build logs or embedded workflow",'
+          if old_report in text:
+              text = text.replace(old_report, new_report, 1)
+          elif new_report not in text:
+              raise SystemExit("Google login verification report anchor was missing")
+          intake_report = '              "In-game intake: game runner reads a fresh official Google link from the foreground clipboard",'
+          if intake_report not in text:
+              if new_report not in text:
+                  raise SystemExit("Updated Google login report anchor was missing")
+              text = text.replace(new_report, new_report + "\n" + intake_report, 1)
+          path.write_text(text, encoding="utf-8")
+          print("Patched only the Google authentication handoff and its verification. Existing Free Chat and Nocturne build steps remain untouched.")
+
+          PY
+
+      - name: Commit workflow update
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$TARGET_WORKFLOW"
+          if git diff --cached --quiet; then
+            echo "Google login bridge is already patched; no workflow file changes needed."
+          else
+            git commit -m "Add in-game Google login clipboard handoff"
+            git push origin "HEAD:$GITHUB_REF_NAME"
+          fi
+
+      - name: Start the existing Nocturne Android APK build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh workflow run "$TARGET_WORKFLOW_FILE" \
+            --ref "$GITHUB_REF_NAME" \
+            -f "game_libs_version=$GAME_LIBS_VERSION"
+          echo "Dispatched the existing Nocturne Android APK build."
+          echo "https://github.com/$GITHUB_REPOSITORY/actions/workflows/Nocturne-Android-FreeChat-GoogleMerge-Fixed.yml"
