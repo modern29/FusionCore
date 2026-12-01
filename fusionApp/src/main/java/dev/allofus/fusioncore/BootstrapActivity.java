@@ -1,5 +1,5 @@
 
-name: Nocturne Android APK (Menu Fix)
+name: Nocturne Android APK (Native Menu Toggle)
 
 on:
   workflow_dispatch:
@@ -47,7 +47,6 @@ jobs:
           anchor = '            Os.setenv("TEMP", path, true);'
 
           addition = anchor + '''
-                      // MonoMod must use writable app-private cache storage.
                       File monoModCache = new File(path, ".cache");
                       if (!monoModCache.isDirectory() && !monoModCache.mkdirs()) {
                           throw new IOException("Cannot create MonoMod cache: "
@@ -107,7 +106,7 @@ jobs:
           dotnet nuget add source https://api.nuget.org/v3/index.json --name nuget.org
           dotnet nuget add source https://nuget.bepinex.dev/v3/index.json --name bepinex
 
-      - name: Prepare Android-compatible Nocturne project
+      - name: Prepare Android Nocturne and native menu button
         shell: bash
         run: |
           set -euo pipefail
@@ -144,11 +143,9 @@ jobs:
           if startup in source:
               source = source.replace(startup, "        Logger = Log;", 1)
 
-          # Use the app-private temporary directory provided by BootstrapActivity.
           temp_anchor = "        ErrLog.Start();\n\n        InstallHarmonyXNoiseFilter();"
           temp_replacement = (
               "        ErrLog.Start();\n\n"
-              "        // Use app-private temp storage on Android.\n"
               "        try\n"
               "        {\n"
               "            var androidTemp = System.Environment.GetEnvironmentVariable(\"TMPDIR\");\n"
@@ -159,10 +156,6 @@ jobs:
               "                System.Environment.SetEnvironmentVariable(\"TMP\", androidTemp);\n"
               "                System.Environment.SetEnvironmentVariable(\"TEMP\", androidTemp);\n"
               "                Logger.LogInfo(\"Using app-private Android temp directory: \" + androidTemp);\n"
-              "            }\n"
-              "            else\n"
-              "            {\n"
-              "                Logger.LogWarning(\"TMPDIR was not provided by the Android bootstrap.\");\n"
               "            }\n"
               "        }\n"
               "        catch (System.Exception tempError)\n"
@@ -176,7 +169,6 @@ jobs:
               raise SystemExit("Expected plugin startup/temp anchor not found")
           source = source.replace(temp_anchor, temp_replacement, 1)
 
-          # Guard Harmony patching so a patch failure does not block menu initialization.
           patch_pattern = (
               r"(?m)^(?P<indent>[ \t]*)"
               r"_harmony\.PatchAll\(typeof\(NocturnePlugin\)\.Assembly\);[ \t]*$"
@@ -193,15 +185,14 @@ jobs:
                   f"{indent}}}\n"
                   f"{indent}catch (System.Exception patchError)\n"
                   f"{indent}{{\n"
-                  f"{indent}    Logger.LogError(\"Harmony patching failed on Android; continuing with Nocturne UI initialization: \" + patchError);\n"
+                  f"{indent}    Logger.LogError(\"Harmony patching failed on Android: \" + patchError);\n"
                   f"{indent}}}"
               )
 
           source, patch_count = re.subn(patch_pattern, guard_patch, source)
           if patch_count != 1:
-              raise SystemExit(f"Expected exactly one Harmony PatchAll call, found {patch_count}")
+              raise SystemExit(f"Expected one Harmony PatchAll call, found {patch_count}")
 
-          # Remove the original Harmony reference assignment after the guarded call.
           source = re.sub(
               r"(?m)^([ \t]*)_harmonyRef = _harmony;\n(?=[ \t]*ApplyTelemetryPreference\(\);)",
               "",
@@ -209,7 +200,6 @@ jobs:
               count=1
           )
 
-          # Replace AddTracked<T> by matching its C# structure, not whitespace-sensitive text.
           add_pattern = re.compile(
               r"(?ms)^    private void AddTracked<T>\(\) where T : MonoBehaviour\n"
               r"    \{\n"
@@ -218,6 +208,7 @@ jobs:
               r"            _components\.Add\(comp\);\n"
               r"    \}"
           )
+
           new_add = "\n".join([
               "    private void AddTracked<T>() where T : MonoBehaviour",
               "    {",
@@ -230,30 +221,27 @@ jobs:
               "                Logger?.LogInfo(\"Initialized Nocturne component: \" + typeof(T).FullName);",
               "            }",
               "            else",
-              "            {",
               "                Logger?.LogError(\"Nocturne component returned null: \" + typeof(T).FullName);",
-              "            }",
               "        }",
-              "        catch (System.Exception componentError)",
+              "        catch (System.Exception e)",
               "        {",
-              "            Logger?.LogError(\"Failed to initialize Nocturne component \" + typeof(T).FullName + \": \" + componentError);",
+              "            Logger?.LogError(\"Failed to initialize \" + typeof(T).FullName + \": \" + e);",
               "        }",
               "    }"
           ])
-          source, add_count = add_pattern.subn(lambda _match: new_add, source)
-          if add_count != 1:
-              raise SystemExit(f"Expected exactly one AddTracked<T> method, found {add_count}")
 
-          # Exclude desktop-only music and Discord components.
+          source, add_count = add_pattern.subn(lambda m: new_add, source)
+          if add_count != 1:
+              raise SystemExit(f"Expected one AddTracked method, found {add_count}")
+
           for call in (
               "        AddTracked<NocturneMusicPlayer>();\n",
               "        AddTracked<NocturneDiscordPresence>();\n"
           ):
               if call not in source:
-                  raise SystemExit(f"Expected optional registration missing: {call.strip()}")
+                  raise SystemExit(f"Optional component registration missing: {call.strip()}")
               source = source.replace(call, "", 1)
 
-          # Confirm the actual menu components remain registered.
           for call in (
               "AddTracked<NocturneMenu>();",
               "AddTracked<NocturneHud>();",
@@ -262,7 +250,146 @@ jobs:
               if call not in source:
                   raise SystemExit(f"Required menu registration missing: {call}")
 
+          # Install the separate Android-native toggle bridge.
+          install_anchor = "        AddTracked<NocturneMenuButton>();"
+          if source.count(install_anchor) != 1:
+              raise SystemExit("Could not locate Nocturne menu component registration")
+
+          source = source.replace(
+              install_anchor,
+              "        NocturneAndroidBridge.Install();\n" + install_anchor,
+              1
+          )
+
           plugin.write_text(source, encoding="utf-8")
+
+          # Create the C# receiver for Android UnitySendMessage.
+          bridge = root / "Menu/NocturneAndroidBridge.cs"
+          bridge.write_text(r'''
+          using UnityEngine;
+
+          namespace Nocturne;
+
+          internal sealed class NocturneAndroidBridge : MonoBehaviour
+          {
+              private static GameObject _host;
+              private bool _buttonShown;
+
+              internal static void Install()
+              {
+                  if (_host != null) return;
+
+                  _host = new GameObject("NocturneAndroidBridge");
+                  Object.DontDestroyOnLoad(_host);
+                  _host.AddComponent<NocturneAndroidBridge>();
+              }
+
+              private void Update()
+              {
+          #if NOCTURNE_ANDROID
+                  if (_buttonShown) return;
+
+                  try
+                  {
+                      using (var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
+                      using (var activity = player.GetStatic<AndroidJavaObject>("currentActivity"))
+                      using (var helper = new AndroidJavaClass("dev.allofus.fusioncore.NocturneNativeMenuButton"))
+                      {
+                          if (activity == null) return;
+                          helper.CallStatic("show", activity);
+                          _buttonShown = true;
+                          NocturnePlugin.Logger?.LogInfo("Android native Nocturne button installed.");
+                      }
+                  }
+                  catch (System.Exception e)
+                  {
+                      NocturnePlugin.Logger?.LogError("Android native button install failed: " + e);
+                  }
+          #endif
+              }
+
+              public void ToggleMenu()
+              {
+                  NocturneMenu.ToggleRequest = true;
+                  NocturnePlugin.Logger?.LogInfo("Android native Nocturne toggle pressed.");
+              }
+          }
+          ''', encoding="utf-8")
+
+          # Add the native Android button implementation to the APK.
+          java = Path(
+              "fusionApp/src/main/java/dev/allofus/fusioncore/NocturneNativeMenuButton.java"
+          )
+          java.parent.mkdir(parents=True, exist_ok=True)
+          java.write_text(r'''
+          package dev.allofus.fusioncore;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.Gravity;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+
+          import com.unity3d.player.UnityPlayer;
+
+          public final class NocturneNativeMenuButton {
+              private static Button button;
+
+              private NocturneNativeMenuButton() {}
+
+              private static int dp(Activity activity, float value) {
+                  return (int)(value * activity.getResources()
+                      .getDisplayMetrics().density + 0.5f);
+              }
+
+              public static void show(Activity activity) {
+                  if (activity == null) return;
+
+                  activity.runOnUiThread(() -> {
+                      if (button != null && button.getParent() != null) return;
+
+                      Button b = new Button(activity);
+                      b.setText("☰  NOCTURNE");
+                      b.setTextColor(Color.WHITE);
+                      b.setTextSize(14);
+                      b.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                      b.setAllCaps(false);
+                      b.setPadding(dp(activity, 12), 0, dp(activity, 12), 0);
+
+                      GradientDrawable background = new GradientDrawable();
+                      background.setColor(Color.rgb(25, 65, 125));
+                      background.setCornerRadius(dp(activity, 12));
+                      background.setStroke(dp(activity, 1), Color.WHITE);
+                      b.setBackground(background);
+                      b.setElevation(dp(activity, 8));
+
+                      FrameLayout.LayoutParams params =
+                          new FrameLayout.LayoutParams(
+                              dp(activity, 158),
+                              dp(activity, 52),
+                              Gravity.BOTTOM | Gravity.START
+                          );
+
+                      params.leftMargin = dp(activity, 16);
+                      params.bottomMargin = dp(activity, 24);
+
+                      b.setOnClickListener(v ->
+                          UnityPlayer.UnitySendMessage(
+                              "NocturneAndroidBridge",
+                              "ToggleMenu",
+                              ""
+                          )
+                      );
+
+                      activity.addContentView(b, params);
+                      button = b;
+                  });
+              }
+          }
+          ''', encoding="utf-8")
 
           # Replace unsupported legacy TextBoxTMP caretPos references.
           chat_source = chat.read_text(encoding="utf-8-sig")
@@ -276,9 +403,11 @@ jobs:
               raise SystemExit("Expected PlayerPoster.W dependency was not found")
           player_gfx.write_text(gfx_source.replace("PlayerPoster.W", "300f"), encoding="utf-8")
 
-          # Force the original button setting on for Android installs.
+          # Enable the original menu button setting.
           config_source = config.read_text(encoding="utf-8-sig")
-          config_anchor = '        MenuButtonY = config.Bind("QoL", "MenuButtonY", -1f, "Saved Y of the on-screen menu button (-1 = auto).");'
+          config_anchor = '        MenuButtonY = config.Bind("QoL", "MenuButtonY", -1f, "Saved Y of the on-screen menu button (-1 = auto.");'
+          if config_anchor not in config_source:
+              config_anchor = '        MenuButtonY = config.Bind("QoL", "MenuButtonY", -1f, "Saved Y of the on-screen menu button (-1 = auto).");'
           if config_source.count(config_anchor) != 1:
               raise SystemExit("MenuButton config anchor not found")
           config_source = config_source.replace(
@@ -288,53 +417,15 @@ jobs:
           )
           config.write_text(config_source, encoding="utf-8")
 
-          # Remove the old desktop HUD/main-menu visibility gate.
+          # Disable the old Unity OnGUI button implementation.
           button_source = menu_button.read_text(encoding="utf-8-sig")
           visibility_anchor = "        return HudManager.InstanceExists || AtMainMenu();"
           if button_source.count(visibility_anchor) != 1:
               raise SystemExit("Menu button visibility anchor not found")
-          button_source = button_source.replace(visibility_anchor, "        return true;", 1)
-
-          # Add a standalone Unity OnGUI touch button. This is drawn by Unity
-          # itself and does not depend on NocturneGuiHost.DrawGui being called.
-          draw_anchor = "    internal void DrawGui()" + chr(10) + "    {"
-          if button_source.count(draw_anchor) != 1:
-              raise SystemExit("NocturneMenuButton.DrawGui anchor not found")
-          android_button = """    public void OnGUI()
-          {
-              if (NocturneGate.Tripped) return;
-
-              Rect safe = Screen.safeArea;
-              Rect button = new Rect(
-                  safe.xMin + 16f,
-                  Screen.height - safe.yMax + 16f,
-                  176f,
-                  50f
-              );
-
-              int oldDepth = GUI.depth;
-              Color oldBackground = GUI.backgroundColor;
-              GUI.depth = -10000;
-              GUI.backgroundColor = new Color(0.10f, 0.34f, 0.68f, 0.96f);
-
-              if (GUI.Button(button, NocturneMenu.Opened ? "CLOSE NOCTURNE" : "OPEN NOCTURNE"))
-              {
-                  NocturneMenu.ToggleRequest = true;
-                  NocturnePlugin.Logger?.LogInfo("Android Nocturne toggle button pressed.");
-              }
-
-              GUI.backgroundColor = oldBackground;
-              GUI.depth = oldDepth;
-          }
-
-          """
-          button_source = button_source.replace(
-              draw_anchor,
-              android_button + draw_anchor,
-              1
-          )
+          button_source = button_source.replace(visibility_anchor, "        return false;", 1)
           menu_button.write_text(button_source, encoding="utf-8")
 
+          # Configure the Android-targeted project.
           tree = ET.parse(project)
           xml = tree.getroot()
           pg = xml.find("PropertyGroup")
@@ -387,8 +478,12 @@ jobs:
 
           ET.indent(tree, space="  ")
           tree.write(project, encoding="utf-8", xml_declaration=True)
-          print("Android Nocturne source prepared successfully.")
+          print("Native Android menu bridge and Nocturne project prepared.")
           PY
+
+          grep -q 'NocturneAndroidBridge.Install' nocturne-src/src/Core/NocturnePlugin.cs
+          grep -q 'UnityPlayer.UnitySendMessage' fusionApp/src/main/java/dev/allofus/fusioncore/NocturneNativeMenuButton.java
+          grep -q 'ToggleMenu' nocturne-src/src/Menu/NocturneAndroidBridge.cs
 
       - name: Restore and resolve Android interop references
         shell: bash
@@ -444,6 +539,15 @@ jobs:
 
           dotnet build "$PROJECT" --configuration Release --no-restore --verbosity minimal
           test -s "nocturne-src/src/bin/Release/net10.0/NocturneMenu.dll"
+
+      - name: Verify native Android button source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s fusionApp/src/main/java/dev/allofus/fusioncore/NocturneNativeMenuButton.java
+          grep -q 'NocturneAndroidBridge' fusionApp/src/main/java/dev/allofus/fusioncore/NocturneNativeMenuButton.java
+          grep -q 'ToggleMenu' nocturne-src/src/Menu/NocturneAndroidBridge.cs
+          echo "Native Android button and Nocturne toggle bridge verified."
 
       - name: Embed Nocturne in FusionCore runtime
         shell: bash
@@ -507,6 +611,11 @@ jobs:
           with zipfile.ZipFile(BytesIO(data)) as runtime:
               if "plugins/NocturneMenu.dll" not in runtime.namelist():
                   raise SystemExit("NocturneMenu.dll is missing from embedded runtime")
+
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              java_dex = [n for n in apk.namelist() if n.startswith("classes") and n.endswith(".dex")]
+              if not java_dex:
+                  raise SystemExit("APK contains no compiled Android DEX files")
 
           print(f"Verified Nocturne is embedded in {sys.argv[1]}")
           PY
