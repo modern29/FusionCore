@@ -1,4 +1,4 @@
-name: Nocturne Android APK (Menu Fix)
+name: Nocturne Android APK (Native Menu Bridge)
 
 on:
   workflow_dispatch:
@@ -19,22 +19,38 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     env:
       BEPINEX_VERSION: ${{ inputs.game_libs_version || '6.0.0-be.788' }}
+      NOCTURNE_COMMIT: 7779298c15553baeabab95d8ab92b369d3a3af14
+      MARKER_NAME: nocturne-menu-toggle
 
     steps:
       - name: Checkout FusionCore
         uses: actions/checkout@v4
 
-      - name: Restore Android BootstrapActivity source
+      # The current repository copy of BootstrapActivity.java is not Java source.
+      # Fetch the pinned known-good source to a temporary file, validate its
+      # temp-directory setup, and only then replace the workspace copy.
+      - name: Restore and validate known-good BootstrapActivity.java
         shell: bash
         run: |
           set -euo pipefail
-          curl --fail --location --silent --show-error https://raw.githubusercontent.com/modern29/FusionCore/9ab574aa8759c29b34a7a2ad1af5260237d52e0/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java --output fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
-          grep -q 'configureRuntimeTempDirectory' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
-          grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
-          echo "Restored known-good BootstrapActivity.java."
+          SOURCE_URL="https://raw.githubusercontent.com/modern29/FusionCore/9ab574aa8759c29b34a7a2ad1af5260237d52e0/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+          RESTORED="/tmp/BootstrapActivity.java"
+          TARGET="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+          curl --fail --location --silent --show-error "$SOURCE_URL" --output "$RESTORED"
+          grep -Fq 'configureRuntimeTempDirectory()' "$RESTORED"
+          grep -Fq 'new File(getCacheDir(), "fusion-tmp")' "$RESTORED"
+          grep -Fq 'Os.setenv("TMPDIR", path, true)' "$RESTORED"
+          grep -Fq 'Os.setenv("TMP", path, true)' "$RESTORED"
+          grep -Fq 'Os.setenv("TEMP", path, true)' "$RESTORED"
+          grep -Fq 'configureRuntimeTempDirectory();' "$RESTORED"
+          mkdir -p "$(dirname "$TARGET")"
+          install -m 0644 "$RESTORED" "$TARGET"
+          echo "BOOTSTRAP_TMPDIR_SOURCE=$SOURCE_URL"
+          echo "BOOTSTRAP_TMPDIR_RULE=getCacheDir()/fusion-tmp"
+          echo "Restored validated BootstrapActivity.java."
 
       - name: Extract supplied Android interop assemblies
         shell: bash
@@ -46,11 +62,23 @@ jobs:
           unzip -oq "$ARCHIVE" -d /tmp/nocturne-android-interop
           test -s /tmp/nocturne-android-interop/Assembly-CSharp.dll
           test -s /tmp/nocturne-android-interop/Il2CppInterop.Runtime.dll
+          echo "Android interop archive extracted successfully."
 
-      - name: Checkout pinned Nocturne source
+      - name: Checkout and verify pinned Nocturne source
+        shell: bash
         run: |
+          set -euo pipefail
           git clone https://github.com/Veltrix-s/OnyxMenu.git nocturne-src
-          git -C nocturne-src checkout 7779298c15553baeabab95d8ab92b369d3a3af14
+          git -C nocturne-src checkout --detach "$NOCTURNE_COMMIT"
+          ACTUAL="$(git -C nocturne-src rev-parse HEAD)"
+          test "$ACTUAL" = "$NOCTURNE_COMMIT"
+          echo "Pinned Nocturne source: $ACTUAL"
+          test -s nocturne-src/src/Core/NocturnePlugin.cs
+          test -s nocturne-src/src/Menu/NocturneMenu.cs
+          grep -Fq 'internal static bool ToggleRequest;' nocturne-src/src/Menu/NocturneMenu.cs
+          grep -Fq 'if (ToggleRequest)' nocturne-src/src/Menu/NocturneMenu.cs
+          grep -Fq 'NocturneGate.Init();' nocturne-src/src/Core/NocturnePlugin.cs
+          echo "Pinned menu-toggle and gate anchors verified."
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -66,12 +94,13 @@ jobs:
       - name: Configure NuGet feeds
         shell: bash
         run: |
+          set -euo pipefail
           dotnet nuget remove source nuget.org || true
           dotnet nuget remove source bepinex || true
           dotnet nuget add source https://api.nuget.org/v3/index.json --name nuget.org
           dotnet nuget add source https://nuget.bepinex.dev/v3/index.json --name bepinex
 
-      - name: Prepare Android-compatible Nocturne project
+      - name: Prepare Android-compatible Nocturne and add managed bridge
         shell: bash
         run: |
           set -euo pipefail
@@ -86,31 +115,172 @@ jobs:
           plugin = root / "Core/NocturnePlugin.cs"
           chat = root / "Chat/ChatPatches.cs"
           player_gfx = root / "Music/PlayerGfx.cs"
+          bridge = root / "Core/NocturneAndroidBridge.cs"
 
-          for p in (project, plugin, chat, player_gfx):
-              if not p.is_file():
-                  raise SystemExit(f"Required upstream source missing: {p}")
+          # Read every file and validate every patch anchor before writing any file.
+          for path in (project, plugin, chat, player_gfx):
+              if not path.is_file():
+                  raise SystemExit(f"Required upstream source missing: {path}")
+          if bridge.exists():
+              raise SystemExit(f"Unexpected pre-existing bridge source: {bridge}")
 
           source = plugin.read_text(encoding="utf-8-sig")
+          gate_attribute = '[BepInProcess("Among Us.exe")]'
+          if source.count(gate_attribute) != 1:
+              raise SystemExit("Expected exactly one Windows BepInProcess attribute")
+          if source.count("NocturneGate.Init();") != 1:
+              raise SystemExit("NocturneGate.Init() missing or duplicated before patching")
 
-          gate = '[BepInProcess("Among Us.exe")]'
-          if gate not in source:
-              raise SystemExit("Expected Windows BepInProcess gate was not found")
-          source = source.replace(gate + "\n", "", 1)
-
-          startup = (
+          startup_anchor = (
               "        NocturneDependencies.Setup();\n"
               "        Logger = Log;\n"
               "        NocturneDependencies.FlushLog();"
           )
-          if startup in source:
-              source = source.replace(startup, "        Logger = Log;", 1)
+          if source.count(startup_anchor) != 1:
+              raise SystemExit("Expected Android dependency/logging startup anchor not found exactly once")
 
-          # Use the app-private temporary directory provided by BootstrapActivity.
           temp_anchor = "        ErrLog.Start();\n\n        InstallHarmonyXNoiseFilter();"
+          if source.count(temp_anchor) != 1:
+              raise SystemExit("Expected plugin startup/TMPDIR anchor not found exactly once")
+
+          patch_pattern = re.compile(
+              r"(?m)^(?P<indent>[ \t]*)"
+              r"_harmony\.PatchAll\(typeof\(NocturnePlugin\)\.Assembly\);[ \t]*$"
+          )
+          if len(list(patch_pattern.finditer(source))) != 1:
+              raise SystemExit("Expected exactly one Harmony PatchAll call")
+
+          add_pattern = re.compile(
+              r"(?ms)^    private void AddTracked<T>\(\) where T : MonoBehaviour\n"
+              r"    \{\n"
+              r"        T comp = AddComponent<T>\(\);\n"
+              r"        if \(comp != null\)\n"
+              r"            _components\.Add\(comp\);\n"
+              r"    \}"
+          )
+          if len(list(add_pattern.finditer(source))) != 1:
+              raise SystemExit("Expected exactly one original AddTracked<T> method")
+
+          menu_anchor = "        AddTracked<NocturneMenuButton>();\n"
+          if source.count(menu_anchor) != 1:
+              raise SystemExit("Expected NocturneMenuButton registration anchor exactly once")
+          for required in (
+              "AddTracked<NocturneMenu>();",
+              "AddTracked<NocturneHud>();",
+              "AddTracked<NocturneMenuButton>();",
+              "AddTracked<NocturneAutoLobbyReturn>();",
+          ):
+              if source.count(required) != 1:
+                  raise SystemExit(f"Required tracked component registration missing/duplicated: {required}")
+          for optional in (
+              "        AddTracked<NocturneMusicPlayer>();\n",
+              "        AddTracked<NocturneDiscordPresence>();\n",
+          ):
+              if source.count(optional) != 1:
+                  raise SystemExit(f"Expected desktop-only registration anchor missing/duplicated: {optional.strip()}")
+
+          chat_source = chat.read_text(encoding="utf-8-sig")
+          if chat_source.count("box.caretPos") != 2:
+              raise SystemExit("Expected exactly two legacy caretPos references")
+          gfx_source = player_gfx.read_text(encoding="utf-8-sig")
+          if gfx_source.count("PlayerPoster.W") != 1:
+              raise SystemExit("Expected exactly one PlayerPoster.W dependency")
+
+          tree = ET.parse(project)
+          xml = tree.getroot()
+          if xml.find("PropertyGroup") is None:
+              raise SystemExit("Nocturne project has no PropertyGroup")
+
+          # Generate the Android-only bridge. It consumes each marker once and
+          # queues closely spaced taps instead of repeatedly setting the same flag.
+          bridge_source = r'''using System;
+          using System.IO;
+          using UnityEngine;
+
+          namespace Nocturne;
+
+          public sealed class NocturneAndroidBridge : MonoBehaviour
+          {
+              private const string MarkerName = "nocturne-menu-toggle";
+              private const float PollInterval = 0.10f;
+
+              private string _markerPath;
+              private float _nextPoll;
+              private float _nextErrorLog;
+              private int _pendingToggles;
+
+              public void Start()
+              {
+                  try
+                  {
+                      string tempRoot = Environment.GetEnvironmentVariable("TMPDIR");
+                      if (string.IsNullOrWhiteSpace(tempRoot) || !Path.IsPathRooted(tempRoot))
+                      {
+                          NocturnePlugin.Logger?.LogError("Android menu bridge: TMPDIR is missing or not an absolute path.");
+                          return;
+                      }
+
+                      if (!Directory.Exists(tempRoot))
+                      {
+                          NocturnePlugin.Logger?.LogError("Android menu bridge: BootstrapActivity TMPDIR does not exist: " + tempRoot);
+                          return;
+                      }
+
+                      _markerPath = Path.Combine(tempRoot, MarkerName);
+                      NocturnePlugin.Logger?.LogInfo("Android menu bridge watching marker: " + _markerPath);
+                  }
+                  catch (Exception error)
+                  {
+                      NocturnePlugin.Logger?.LogError("Android menu bridge initialization failed: " + error);
+                  }
+              }
+
+              public void Update()
+              {
+                  if (string.IsNullOrEmpty(_markerPath))
+                      return;
+
+                  float now = Time.unscaledTime;
+                  if (now >= _nextPoll)
+                  {
+                      _nextPoll = now + PollInterval;
+                      try
+                      {
+                          if (File.Exists(_markerPath))
+                          {
+                              File.Delete(_markerPath);
+                              _pendingToggles++;
+                              NocturnePlugin.Logger?.LogInfo("Android menu toggle marker consumed.");
+                          }
+                      }
+                      catch (Exception error)
+                      {
+                          if (now >= _nextErrorLog)
+                          {
+                              _nextErrorLog = now + 5f;
+                              NocturnePlugin.Logger?.LogWarning("Android menu marker poll failed: " + error.Message);
+                          }
+                      }
+                  }
+
+                  // NocturneMenu.Update clears ToggleRequest when it consumes it.
+                  // Wait for that clear before dispatching another queued tap.
+                  if (_pendingToggles > 0 && !NocturneMenu.ToggleRequest)
+                  {
+                      NocturneMenu.ToggleRequest = true;
+                      _pendingToggles--;
+                  }
+              }
+          }
+          '''
+
+          # Apply source transforms in memory only after all upstream anchors pass.
+          source = source.replace(gate_attribute + "\n", "", 1)
+          source = source.replace(startup_anchor, "        Logger = Log;", 1)
+
           temp_replacement = (
               "        ErrLog.Start();\n\n"
-              "        // Use app-private temp storage on Android.\n"
+              "        // BootstrapActivity sets this before managed runtime initialization.\n"
               "        try\n"
               "        {\n"
               "            var androidTemp = System.Environment.GetEnvironmentVariable(\"TMPDIR\");\n"
@@ -124,7 +294,7 @@ jobs:
               "            }\n"
               "            else\n"
               "            {\n"
-              "                Logger.LogWarning(\"TMPDIR was not provided by the Android bootstrap.\");\n"
+              "                Logger.LogError(\"BootstrapActivity did not provide TMPDIR; Android menu marker bridge cannot operate.\");\n"
               "            }\n"
               "        }\n"
               "        catch (System.Exception tempError)\n"
@@ -133,16 +303,7 @@ jobs:
               "        }\n\n"
               "        InstallHarmonyXNoiseFilter();"
           )
-
-          if temp_anchor not in source:
-              raise SystemExit("Expected plugin startup/temp anchor not found")
           source = source.replace(temp_anchor, temp_replacement, 1)
-
-          # Guard Harmony patching so a patch failure does not block menu initialization.
-          patch_pattern = (
-              r"(?m)^(?P<indent>[ \t]*)"
-              r"_harmony\.PatchAll\(typeof\(NocturnePlugin\)\.Assembly\);[ \t]*$"
-          )
 
           def guard_patch(match):
               indent = match.group("indent")
@@ -150,36 +311,52 @@ jobs:
                   f"{indent}_harmonyRef = _harmony;\n"
                   f"{indent}try\n"
                   f"{indent}{{\n"
-                  f"{indent}    _harmony.PatchAll(typeof(NocturnePlugin).Assembly);\n"
-                  f"{indent}    Logger.LogInfo(\"Nocturne Harmony patches applied.\");\n"
+                  f"{indent}    System.Type[] patchTypes;\n"
+                  f"{indent}    try\n"
+                  f"{indent}    {{\n"
+                  f"{indent}        patchTypes = typeof(NocturnePlugin).Assembly.GetTypes();\n"
+                  f"{indent}    }}\n"
+                  f"{indent}    catch (System.Reflection.ReflectionTypeLoadException typeError)\n"
+                  f"{indent}    {{\n"
+                  f"{indent}        patchTypes = typeError.Types;\n"
+                  f"{indent}        Logger.LogWarning(\"Some Nocturne types could not be loaded for Harmony: \" + typeError);\n"
+                  f"{indent}    }}\n"
+                  f"{indent}    int patchTypesOk = 0;\n"
+                  f"{indent}    int patchTypesFailed = 0;\n"
+                  f"{indent}    foreach (System.Type patchType in patchTypes)\n"
+                  f"{indent}    {{\n"
+                  f"{indent}        if (patchType == null) continue;\n"
+                  f"{indent}        try\n"
+                  f"{indent}        {{\n"
+                  f"{indent}            _harmony.PatchAll(patchType);\n"
+                  f"{indent}            patchTypesOk++;\n"
+                  f"{indent}        }}\n"
+                  f"{indent}        catch (System.Exception typePatchError)\n"
+                  f"{indent}        {{\n"
+                  f"{indent}            patchTypesFailed++;\n"
+                  f'{indent}            Logger.LogError("Skipped incompatible Harmony patch type " + patchType.FullName + ": " + typePatchError);\n'
+                  f"{indent}        }}\n"
+                  f"{indent}    }}\n"
+                  f'{indent}    Logger.LogInfo("Nocturne per-type Harmony pass finished. Successful types: " + patchTypesOk + ", failed types: " + patchTypesFailed);\n'
                   f"{indent}}}\n"
                   f"{indent}catch (System.Exception patchError)\n"
                   f"{indent}{{\n"
-                  f"{indent}    Logger.LogError(\"Harmony patching failed on Android; continuing with Nocturne UI initialization: \" + patchError);\n"
+                  f"{indent}    Logger.LogError(\"Harmony discovery failed on Android; continuing with Nocturne UI initialization: \" + patchError);\n"
                   f"{indent}}}"
               )
-
-          source, patch_count = re.subn(patch_pattern, guard_patch, source)
+          source, patch_count = patch_pattern.subn(guard_patch, source)
           if patch_count != 1:
-              raise SystemExit(f"Expected exactly one Harmony PatchAll call, found {patch_count}")
+              raise SystemExit(f"Harmony PatchAll replacement count changed unexpectedly: {patch_count}")
 
-          # Remove the original Harmony reference assignment after the guarded call.
-          source = re.sub(
+          source, original_ref_count = re.subn(
               r"(?m)^([ \t]*)_harmonyRef = _harmony;\n(?=[ \t]*ApplyTelemetryPreference\(\);)",
               "",
               source,
-              count=1
+              count=1,
           )
+          if original_ref_count != 1:
+              raise SystemExit("Could not remove original Harmony reference assignment after guarded call")
 
-          # Replace AddTracked<T> by matching its C# structure, not whitespace-sensitive text.
-          add_pattern = re.compile(
-              r"(?ms)^    private void AddTracked<T>\(\) where T : MonoBehaviour\n"
-              r"    \{\n"
-              r"        T comp = AddComponent<T>\(\);\n"
-              r"        if \(comp != null\)\n"
-              r"            _components\.Add\(comp\);\n"
-              r"    \}"
-          )
           new_add = "\n".join([
               "    private void AddTracked<T>() where T : MonoBehaviour",
               "    {",
@@ -200,54 +377,51 @@ jobs:
               "        {",
               "            Logger?.LogError(\"Failed to initialize Nocturne component \" + typeof(T).FullName + \": \" + componentError);",
               "        }",
-              "    }"
+              "    }",
           ])
           source, add_count = add_pattern.subn(lambda _match: new_add, source)
           if add_count != 1:
-              raise SystemExit(f"Expected exactly one AddTracked<T> method, found {add_count}")
+              raise SystemExit(f"AddTracked<T> replacement count changed unexpectedly: {add_count}")
 
-          # Exclude desktop-only music and Discord components.
-          for call in (
+          for optional in (
               "        AddTracked<NocturneMusicPlayer>();\n",
-              "        AddTracked<NocturneDiscordPresence>();\n"
+              "        AddTracked<NocturneDiscordPresence>();\n",
           ):
-              if call not in source:
-                  raise SystemExit(f"Expected optional registration missing: {call.strip()}")
-              source = source.replace(call, "", 1)
+              source = source.replace(optional, "", 1)
 
-          # Confirm the actual menu components remain registered.
-          for call in (
+          source = source.replace(
+              menu_anchor,
+              menu_anchor + "        AddTracked<NocturneAndroidBridge>();\n",
+              1,
+          )
+
+          # Preserve the existing gate call and verify bridge order before writing.
+          if source.count("NocturneGate.Init();") != 1:
+              raise SystemExit("NocturneGate.Init() was unexpectedly changed")
+          if source.count("AddTracked<NocturneAndroidBridge>();") != 1:
+              raise SystemExit("Managed bridge registration was not added exactly once")
+          if not (
+              source.index("AddTracked<NocturneMenuButton>();")
+              < source.index("AddTracked<NocturneAndroidBridge>();")
+              < source.index("NocturneGate.Init();")
+          ):
+              raise SystemExit("Managed bridge registration is not in the required Load() order")
+          for required in (
               "AddTracked<NocturneMenu>();",
               "AddTracked<NocturneHud>();",
-              "AddTracked<NocturneMenuButton>();"
+              "AddTracked<NocturneMenuButton>();",
           ):
-              if call not in source:
-                  raise SystemExit(f"Required menu registration missing: {call}")
+              if required not in source:
+                  raise SystemExit(f"Required Nocturne menu component was removed: {required}")
 
-          plugin.write_text(source, encoding="utf-8")
+          chat_source = chat_source.replace("box.caretPos", "cur.Length")
+          gfx_source = gfx_source.replace("PlayerPoster.W", "300f", 1)
 
-          # Replace unsupported legacy TextBoxTMP caretPos references.
-          chat_source = chat.read_text(encoding="utf-8-sig")
-          if chat_source.count("box.caretPos") != 2:
-              raise SystemExit("Expected exactly two legacy caretPos references")
-          chat.write_text(chat_source.replace("box.caretPos", "cur.Length"), encoding="utf-8")
-
-          # Keep shared graphics utility while removing desktop player dependencies.
-          gfx_source = player_gfx.read_text(encoding="utf-8-sig")
-          if "PlayerPoster.W" not in gfx_source:
-              raise SystemExit("Expected PlayerPoster.W dependency was not found")
-          player_gfx.write_text(gfx_source.replace("PlayerPoster.W", "300f"), encoding="utf-8")
-
-          tree = ET.parse(project)
-          xml = tree.getroot()
           pg = xml.find("PropertyGroup")
-          if pg is None:
-              pg = ET.SubElement(xml, "PropertyGroup")
-
           for tag, value in (
               ("TargetFramework", "net10.0"),
               ("DefineConstants", "$(DefineConstants);NOCTURNE_ANDROID"),
-              ("CopyLocalLockFileAssemblies", "false")
+              ("CopyLocalLockFileAssemblies", "false"),
           ):
               node = pg.find(tag)
               if node is None:
@@ -261,7 +435,7 @@ jobs:
                       group.remove(item)
                   elif item.tag == "EmbeddedResource" and (
                       include.endswith(".dll")
-                      or any(x in include for x in ("winrt", "nocturnewinrt"))
+                      or any(term in include for term in ("winrt", "nocturnewinrt"))
                   ):
                       group.remove(item)
 
@@ -280,17 +454,292 @@ jobs:
                   "Include": "BepInEx.Unity.IL2CPP",
                   "Version": os.environ["BEPINEX_VERSION"],
                   "PrivateAssets": "all",
-                  "ExcludeAssets": "runtime;native"
-              }
+                  "ExcludeAssets": "runtime;native",
+              },
           )
-
           for target in list(xml.findall("Target")):
               if target.attrib.get("Name") == "CopyVersionedDll":
                   xml.remove(target)
 
+          # Only now write the fully prepared sources and project.
+          bridge.parent.mkdir(parents=True, exist_ok=True)
+          bridge.write_text(bridge_source, encoding="utf-8")
+          plugin.write_text(source, encoding="utf-8")
+          chat.write_text(chat_source, encoding="utf-8")
+          player_gfx.write_text(gfx_source, encoding="utf-8")
           ET.indent(tree, space="  ")
           tree.write(project, encoding="utf-8", xml_declaration=True)
-          print("Android Nocturne source prepared successfully.")
+
+          # Post-write invariants.
+          written_plugin = plugin.read_text(encoding="utf-8")
+          written_bridge = bridge.read_text(encoding="utf-8")
+          if "NocturneGate.Init();" not in written_plugin:
+              raise SystemExit("NocturneGate.Init() is missing after patch")
+          if "AddTracked<NocturneAndroidBridge>();" not in written_plugin:
+              raise SystemExit("NocturneAndroidBridge is not registered after patch")
+          if 'Environment.GetEnvironmentVariable("TMPDIR")' not in written_bridge:
+              raise SystemExit("Managed bridge does not read TMPDIR")
+          if '"nocturne-menu-toggle"' not in written_bridge:
+              raise SystemExit("Managed marker filename does not match expected filename")
+          print("Android-compatible Nocturne project prepared.")
+          print("Managed bridge source created and registered before NocturneGate.Init().")
+          print("NocturneGate.Init() preserved; Harmony PatchAll Android guard retained.")
+          print("Managed marker path: Environment.GetEnvironmentVariable(TMPDIR)/nocturne-menu-toggle")
+          PY
+
+      - name: Add native decor overlay and patch GameRuntime lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          game_runtime = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/GameRuntime.java")
+          overlay = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/NocturneAndroidOverlay.java")
+          if not game_runtime.is_file():
+              raise SystemExit(f"Required GameRuntime.java missing: {game_runtime}")
+          if overlay.exists():
+              raise SystemExit(f"Refusing to overwrite existing native overlay source: {overlay}")
+
+          source = game_runtime.read_text(encoding="utf-8")
+          create_anchor = '''        @Override public void callActivityOnCreate(Activity activity, Bundle state) {
+                      prepare(activity);
+                      original.callActivityOnCreate(activity, state);
+                  }'''
+          create_persist_anchor = '''        @Override public void callActivityOnCreate(Activity activity, Bundle state, PersistableBundle persistentState) {
+                      prepare(activity);
+                      original.callActivityOnCreate(activity, state, persistentState);
+                  }'''
+          resume_anchor = '''        @Override public void callActivityOnResume(Activity activity) {
+                      if (gameActivities.contains(activity)) InstrumentationHooks.applyTargetOrientation(activity);
+                      original.callActivityOnResume(activity);
+                  }'''
+          destroy_anchor = '''        @Override public void callActivityOnDestroy(Activity activity) {
+                      pendingIntents.remove(activity);
+                      gameActivities.remove(activity);
+                      original.callActivityOnDestroy(activity);
+                  }'''
+
+          # Validate all lifecycle anchors before changing either source file.
+          for anchor, label in ((create_anchor, "callActivityOnCreate(Bundle)"),
+                                (create_persist_anchor, "callActivityOnCreate(PersistableBundle)"),
+                                (resume_anchor, "callActivityOnResume"),
+                                (destroy_anchor, "callActivityOnDestroy")):
+              if source.count(anchor) != 1:
+                  raise SystemExit(f"Expected exact {label} anchor was not found once")
+          if "package dev.allofus.fusioncore.hooks;" not in source:
+              raise SystemExit("GameRuntime.java package anchor does not match overlay package")
+
+          overlay_source = r'''package dev.allofus.fusioncore.hooks;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.system.Os;
+          import android.util.Log;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.FrameLayout;
+          import android.widget.TextView;
+          import java.io.File;
+          import java.io.IOException;
+          import java.lang.ref.WeakReference;
+          import java.util.Map;
+          import java.util.WeakHashMap;
+
+          /**
+           * In-Activity Nocturne menu button. This is attached to the game Activity's
+           * decor view and does not use TYPE_APPLICATION_OVERLAY or special permissions.
+           */
+          public final class NocturneAndroidOverlay {
+              private static final String TAG = "NocturneAndroidOverlay";
+              private static final String MARKER_NAME = "nocturne-menu-toggle";
+              private static final Map<Activity, WeakReference<TextView>> BUTTONS = new WeakHashMap<>();
+
+              private NocturneAndroidOverlay() {}
+
+              public static void attach(Activity activity) {
+                  if (activity == null) return;
+                  activity.runOnUiThread(() -> attachOnUiThread(activity));
+              }
+
+              public static void detach(Activity activity) {
+                  if (activity == null) return;
+                  activity.runOnUiThread(() -> detachOnUiThread(activity));
+              }
+
+              private static void attachOnUiThread(Activity activity) {
+                  if (activity.isFinishing() || activity.isDestroyed() || activity.getWindow() == null) return;
+
+                  View decorView = activity.getWindow().getDecorView();
+                  if (!(decorView instanceof ViewGroup)) {
+                      Log.e(TAG, "Game Activity decor view is not a ViewGroup; cannot attach menu button.");
+                      return;
+                  }
+                  ViewGroup decor = (ViewGroup) decorView;
+
+                  WeakReference<TextView> oldReference = BUTTONS.get(activity);
+                  TextView oldButton = oldReference == null ? null : oldReference.get();
+                  if (oldButton != null && oldButton.getParent() == decor) {
+                      oldButton.bringToFront();
+                      return;
+                  }
+                  if (oldButton != null && oldButton.getParent() instanceof ViewGroup) {
+                      ((ViewGroup) oldButton.getParent()).removeView(oldButton);
+                  }
+
+                  TextView button = new TextView(activity);
+                  button.setText("N");
+                  button.setGravity(Gravity.CENTER);
+                  button.setTextColor(Color.WHITE);
+                  button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.0f);
+                  button.setTypeface(Typeface.DEFAULT_BOLD);
+                  button.setIncludeFontPadding(false);
+                  button.setContentDescription("Open or close Nocturne menu");
+                  button.setClickable(true);
+                  button.setFocusable(true);
+                  button.setElevation(dp(activity, 10));
+
+                  GradientDrawable background = new GradientDrawable();
+                  background.setShape(GradientDrawable.OVAL);
+                  background.setColor(Color.rgb(39, 55, 88));
+                  background.setStroke(dp(activity, 2), Color.argb(230, 225, 235, 255));
+                  button.setBackground(background);
+                  button.setOnClickListener(view -> writeToggleMarker());
+
+                  FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                          dp(activity, 48), dp(activity, 48),
+                          Gravity.END | Gravity.CENTER_VERTICAL);
+                  params.setMarginEnd(dp(activity, 14));
+                  decor.addView(button, params);
+                  button.bringToFront();
+                  BUTTONS.put(activity, new WeakReference<>(button));
+                  Log.i(TAG, "Attached native Nocturne button to " + activity.getClass().getName());
+              }
+
+              private static void detachOnUiThread(Activity activity) {
+                  WeakReference<TextView> reference = BUTTONS.remove(activity);
+                  TextView button = reference == null ? null : reference.get();
+                  if (button != null && button.getParent() instanceof ViewGroup) {
+                      ((ViewGroup) button.getParent()).removeView(button);
+                  }
+                  Log.i(TAG, "Detached native Nocturne button from " + activity.getClass().getName());
+              }
+
+              private static void writeToggleMarker() {
+                  try {
+                      // This is the same process environment set by BootstrapActivity
+                      // before CoreCLR starts. C# reads this exact TMPDIR variable too.
+                      String tempRoot = Os.getenv("TMPDIR");
+                      if (tempRoot == null || tempRoot.trim().isEmpty()) {
+                          Log.e(TAG, "TMPDIR is unset; cannot signal Nocturne menu toggle.");
+                          return;
+                      }
+                      File directory = new File(tempRoot);
+                      if (!directory.isDirectory()) {
+                          Log.e(TAG, "TMPDIR is not an existing directory: " + tempRoot);
+                          return;
+                      }
+                      File marker = new File(directory, MARKER_NAME);
+                      if (marker.createNewFile()) {
+                          Log.i(TAG, "Wrote Nocturne menu toggle marker: " + marker.getAbsolutePath());
+                      } else {
+                          Log.i(TAG, "Nocturne menu toggle marker is already pending: " + marker.getAbsolutePath());
+                      }
+                  } catch (IOException error) {
+                      Log.e(TAG, "Could not write Nocturne menu toggle marker.", error);
+                  } catch (RuntimeException error) {
+                      Log.e(TAG, "Could not resolve TMPDIR for Nocturne menu toggle marker.", error);
+                  }
+              }
+
+              private static int dp(Activity activity, int value) {
+                  return Math.round(value * activity.getResources().getDisplayMetrics().density);
+              }
+          }
+          '''
+
+          create_replacement = '''        @Override public void callActivityOnCreate(Activity activity, Bundle state) {
+                      prepare(activity);
+                      original.callActivityOnCreate(activity, state);
+                      if (gameActivities.contains(activity)) NocturneAndroidOverlay.attach(activity);
+                  }'''
+          create_persist_replacement = '''        @Override public void callActivityOnCreate(Activity activity, Bundle state, PersistableBundle persistentState) {
+                      prepare(activity);
+                      original.callActivityOnCreate(activity, state, persistentState);
+                      if (gameActivities.contains(activity)) NocturneAndroidOverlay.attach(activity);
+                  }'''
+          resume_replacement = '''        @Override public void callActivityOnResume(Activity activity) {
+                      boolean isGameActivity = gameActivities.contains(activity);
+                      if (isGameActivity) InstrumentationHooks.applyTargetOrientation(activity);
+                      original.callActivityOnResume(activity);
+                      if (isGameActivity) NocturneAndroidOverlay.attach(activity);
+                  }'''
+          destroy_replacement = '''        @Override public void callActivityOnDestroy(Activity activity) {
+                      if (gameActivities.contains(activity)) NocturneAndroidOverlay.detach(activity);
+                      pendingIntents.remove(activity);
+                      gameActivities.remove(activity);
+                      original.callActivityOnDestroy(activity);
+                  }'''
+
+          patched = source.replace(create_anchor, create_replacement, 1)
+          patched = patched.replace(create_persist_anchor, create_persist_replacement, 1)
+          patched = patched.replace(resume_anchor, resume_replacement, 1)
+          patched = patched.replace(destroy_anchor, destroy_replacement, 1)
+          if patched.count("NocturneAndroidOverlay.attach(activity);") != 3:
+              raise SystemExit("Expected overlay attach hooks after both create overloads and resume")
+          if "NocturneAndroidOverlay.detach(activity);" not in patched:
+              raise SystemExit("Destroy lifecycle hook missing after patch")
+
+          overlay.parent.mkdir(parents=True, exist_ok=True)
+          overlay.write_text(overlay_source, encoding="utf-8")
+          game_runtime.write_text(patched, encoding="utf-8")
+          print("Created NocturneAndroidOverlay.java in the game Activity hooks package.")
+          print("Patched GameRuntime: attach after both original create overloads and resume; detach before destroy.")
+          print("Overlay is an Activity decor child; SYSTEM_ALERT_WINDOW is not used.")
+          print("Java marker path: Os.getenv(TMPDIR)/nocturne-menu-toggle")
+          PY
+
+      - name: Verify source patches before compiling
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          plugin = Path("nocturne-src/src/Core/NocturnePlugin.cs").read_text(encoding="utf-8")
+          bridge = Path("nocturne-src/src/Core/NocturneAndroidBridge.cs").read_text(encoding="utf-8")
+          menu = Path("nocturne-src/src/Menu/NocturneMenu.cs").read_text(encoding="utf-8-sig")
+          overlay = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/NocturneAndroidOverlay.java").read_text(encoding="utf-8")
+          runtime = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/GameRuntime.java").read_text(encoding="utf-8")
+          bootstrap = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java").read_text(encoding="utf-8")
+          project = ET.parse("nocturne-src/src/Nocturne.csproj").getroot()
+
+          checks = {
+              "NocturneGate.Init preserved": plugin.count("NocturneGate.Init();") == 1,
+              "Android bridge tracked": plugin.count("AddTracked<NocturneAndroidBridge>();") == 1,
+              "Bridge registration before gate": plugin.index("AddTracked<NocturneAndroidBridge>();") < plugin.index("NocturneGate.Init();"),
+              "Original Nocturne menu retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
+              "Menu consumes ToggleRequest": "if (ToggleRequest)" in menu and "ToggleRequest = false;" in menu,
+              "Bridge reads TMPDIR": 'Environment.GetEnvironmentVariable("TMPDIR")' in bridge,
+              "Bridge marker filename": '"nocturne-menu-toggle"' in bridge,
+              "Java reads TMPDIR via Os.getenv": 'Os.getenv("TMPDIR")' in overlay,
+              "Java marker filename": '"nocturne-menu-toggle"' in overlay,
+              "Per-type Harmony isolation": "_harmony.PatchAll(patchType);" in plugin and "Skipped incompatible Harmony patch type" in plugin,
+              "GameRuntime attaches after both create overloads and resume": runtime.count("NocturneAndroidOverlay.attach(activity);") == 3,
+              "GameRuntime detach hook": "NocturneAndroidOverlay.detach(activity);" in runtime,
+              "Bootstrap app-private temp dir": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap and 'Os.setenv("TMPDIR", path, true)' in bootstrap,
+          }
+          for label, passed in checks.items():
+              print(("PASS" if passed else "FAIL") + ": " + label)
+          failed = [label for label, passed in checks.items() if not passed]
+          if failed:
+              raise SystemExit("Source verification failed: " + ", ".join(failed))
+          print("All source-patch invariants passed before compilation.")
           PY
 
       - name: Restore and resolve Android interop references
@@ -307,38 +756,34 @@ jobs:
           dll_root = Path("/tmp/nocturne-android-interop")
           project = Path("nocturne-src/src/Nocturne.csproj")
           dlls = {}
-
           for path in dll_root.rglob("*.dll"):
               dlls.setdefault(path.stem.lower(), path.resolve())
-
           if not dlls:
               raise SystemExit("No DLLs found in supplied Android interop archive")
 
           tree = ET.parse(project)
           root = tree.getroot()
-
           for group in root.findall("ItemGroup"):
-              for ref in group.findall("Reference"):
-                  name = ref.attrib.get("Include", "").split(",")[0].strip().lower()
+              for reference in group.findall("Reference"):
+                  name = reference.attrib.get("Include", "").split(",")[0].strip().lower()
                   if name in dlls:
-                      hint = ref.find("HintPath")
+                      hint = reference.find("HintPath")
                       if hint is None:
-                          hint = ET.SubElement(ref, "HintPath")
+                          hint = ET.SubElement(reference, "HintPath")
                       hint.text = str(dlls[name])
 
           group = ET.SubElement(root, "ItemGroup")
           existing = {
-              r.attrib.get("Include", "").split(",")[0].strip().lower()
-              for g in root.findall("ItemGroup")
-              for r in g.findall("Reference")
+              reference.attrib.get("Include", "").split(",")[0].strip().lower()
+              for item_group in root.findall("ItemGroup")
+              for reference in item_group.findall("Reference")
           }
-
           for name, path in sorted(dlls.items()):
               if name in existing:
                   continue
-              ref = ET.SubElement(group, "Reference", {"Include": path.stem})
-              ET.SubElement(ref, "HintPath").text = str(path)
-              ET.SubElement(ref, "Private").text = "false"
+              reference = ET.SubElement(group, "Reference", {"Include": path.stem})
+              ET.SubElement(reference, "HintPath").text = str(path)
+              ET.SubElement(reference, "Private").text = "false"
 
           ET.indent(tree, space="  ")
           tree.write(project, encoding="utf-8", xml_declaration=True)
@@ -346,7 +791,17 @@ jobs:
           PY
 
           dotnet build "$PROJECT" --configuration Release --no-restore --verbosity minimal
-          test -s "nocturne-src/src/bin/Release/net10.0/NocturneMenu.dll"
+          DLL="nocturne-src/src/bin/Release/net10.0/NocturneMenu.dll"
+          test -s "$DLL"
+          python3 - "$DLL" <<'PY'
+          import sys
+          from pathlib import Path
+          data = Path(sys.argv[1]).read_bytes()
+          for token in (b"NocturneAndroidBridge", b"nocturne-menu-toggle"):
+              if token not in data:
+                  raise SystemExit(f"Managed bridge metadata/string missing from compiled assembly: {token!r}")
+          print("Compiled NocturneMenu.dll contains NocturneAndroidBridge and the marker filename.")
+          PY
 
       - name: Embed Nocturne in FusionCore runtime
         shell: bash
@@ -359,67 +814,141 @@ jobs:
 
           runtime_zip = Path("fusionApp/src/main/assets/BepInEx-arm64.zip")
           plugin = Path("nocturne-src/src/bin/Release/net10.0/NocturneMenu.dll")
-
           if not runtime_zip.is_file() or not plugin.is_file():
               raise SystemExit("Runtime ZIP or compiled NocturneMenu.dll is missing")
 
           temp = runtime_zip.with_suffix(".zip.tmp")
           entry = "plugins/NocturneMenu.dll"
-
-          with zipfile.ZipFile(runtime_zip) as src, zipfile.ZipFile(
+          with zipfile.ZipFile(runtime_zip) as source, zipfile.ZipFile(
               temp, "w", zipfile.ZIP_DEFLATED, compresslevel=9
-          ) as dst:
-              for info in src.infolist():
+          ) as destination:
+              for info in source.infolist():
                   if info.filename != entry:
-                      dst.writestr(info, src.read(info.filename))
-              dst.write(plugin, entry)
-
+                      destination.writestr(info, source.read(info.filename))
+              destination.write(plugin, entry)
           os.replace(temp, runtime_zip)
 
           with zipfile.ZipFile(runtime_zip) as check:
               if entry not in check.namelist():
                   raise SystemExit("Nocturne plugin failed runtime ZIP verification")
+              data = check.read(entry)
+              if b"NocturneAndroidBridge" not in data or b"nocturne-menu-toggle" not in data:
+                  raise SystemExit("Managed bridge is not present in embedded Nocturne assembly")
+          print("Embedded NocturneMenu.dll including NocturneAndroidBridge.")
           PY
 
       - name: Build FusionCore APK
+        shell: bash
         run: |
+          set -euo pipefail
           chmod +x ./gradlew
           ./gradlew :fusionApp:assembleDebug --stacktrace
 
-      - name: Verify Nocturne is embedded in APK
+      - name: Verify APK contents and bridge wiring
         id: verify
+        shell: bash
         run: |
           set -euo pipefail
-          APK="$(find fusionApp/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          APK="$(find fusionApp/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | sort | head -n 1)"
           test -n "$APK"
+          test -s "$APK"
 
           python3 - "$APK" <<'PY'
+          import re
           import sys
           import zipfile
           from io import BytesIO
+          from pathlib import Path
 
-          with zipfile.ZipFile(sys.argv[1]) as apk:
-              assets = [
-                  n for n in apk.namelist()
-                  if n.endswith("BepInEx-arm64.zip")
-              ]
-              if len(assets) != 1:
-                  raise SystemExit(f"Expected one BepInEx-arm64.zip, got {assets}")
-              data = apk.read(assets[0])
+          apk_path = Path(sys.argv[1])
+          runtime_asset_suffix = "BepInEx-arm64.zip"
+          plugin_entry = "plugins/NocturneMenu.dll"
 
-          with zipfile.ZipFile(BytesIO(data)) as runtime:
-              if "plugins/NocturneMenu.dll" not in runtime.namelist():
-                  raise SystemExit("NocturneMenu.dll is missing from embedded runtime")
+          with zipfile.ZipFile(apk_path) as apk:
+              names = apk.namelist()
+              runtime_assets = [name for name in names if name.endswith(runtime_asset_suffix)]
+              if len(runtime_assets) != 1:
+                  raise SystemExit(f"Expected exactly one {runtime_asset_suffix}; found {runtime_assets}")
+              runtime_bytes = apk.read(runtime_assets[0])
 
-          print(f"Verified Nocturne is embedded in {sys.argv[1]}")
+              dex_names = [name for name in names if re.fullmatch(r"classes(?:[0-9]+)?\.dex", Path(name).name)]
+              if not dex_names:
+                  raise SystemExit("APK contains no classes*.dex files")
+              dex_data = {name: apk.read(name) for name in dex_names}
+
+          with zipfile.ZipFile(BytesIO(runtime_bytes)) as runtime:
+              if plugin_entry not in runtime.namelist():
+                  raise SystemExit("NocturneMenu.dll is missing from embedded BepInEx runtime")
+              plugin_bytes = runtime.read(plugin_entry)
+
+          for token in (b"NocturneAndroidBridge", b"nocturne-menu-toggle"):
+              if token not in plugin_bytes:
+                  raise SystemExit(f"Embedded managed assembly is missing {token!r}")
+
+          overlay_descriptor = b"Ldev/allofus/fusioncore/hooks/NocturneAndroidOverlay;"
+          runtime_descriptor = b"Ldev/allofus/fusioncore/hooks/GameRuntime;"
+          if not any(overlay_descriptor in data for data in dex_data.values()):
+              raise SystemExit("NocturneAndroidOverlay class descriptor missing from APK DEX")
+          if not any(runtime_descriptor in data for data in dex_data.values()):
+              raise SystemExit("GameRuntime class descriptor missing from APK DEX")
+
+          overlay_java = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/NocturneAndroidOverlay.java").read_text(encoding="utf-8")
+          runtime_java = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/GameRuntime.java").read_text(encoding="utf-8")
+          bootstrap_java = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java").read_text(encoding="utf-8")
+          bridge_cs = Path("nocturne-src/src/Core/NocturneAndroidBridge.cs").read_text(encoding="utf-8")
+          plugin_cs = Path("nocturne-src/src/Core/NocturnePlugin.cs").read_text(encoding="utf-8")
+
+          source_checks = {
+              "GameRuntime attaches only tracked game Activities after create/resume": runtime_java.count("if (gameActivities.contains(activity)) NocturneAndroidOverlay.attach(activity);") == 2 and "if (isGameActivity) NocturneAndroidOverlay.attach(activity);" in runtime_java,
+              "Per-type Harmony isolation": "_harmony.PatchAll(patchType);" in plugin_cs and "Skipped incompatible Harmony patch type" in plugin_cs,
+              "GameRuntime detaches tracked game Activities": "if (gameActivities.contains(activity)) NocturneAndroidOverlay.detach(activity);" in runtime_java,
+              "Java marker uses TMPDIR": 'Os.getenv("TMPDIR")' in overlay_java,
+              "Managed marker uses TMPDIR": 'Environment.GetEnvironmentVariable("TMPDIR")' in bridge_cs,
+              "Marker filename agrees on both sides": '"nocturne-menu-toggle"' in overlay_java and '"nocturne-menu-toggle"' in bridge_cs,
+              "Bootstrap configures private fusion-tmp": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap_java and 'Os.setenv("TMPDIR", path, true)' in bootstrap_java,
+              "Bridge is registered in Load": "AddTracked<NocturneAndroidBridge>();" in plugin_cs,
+              "NocturneGate.Init remains": plugin_cs.count("NocturneGate.Init();") == 1,
+              "Original menu toggle remains": "if (ToggleRequest)" in Path("nocturne-src/src/Menu/NocturneMenu.cs").read_text(encoding="utf-8-sig"),
+          }
+          failed = []
+          for label, passed in source_checks.items():
+              print(("PASS" if passed else "FAIL") + ": " + label)
+              if not passed:
+                  failed.append(label)
+          if failed:
+              raise SystemExit("Source/APK wiring verification failed: " + ", ".join(failed))
+
+          report = [
+              "Nocturne Android build verification",
+              f"APK: {apk_path}",
+              "Result: BUILD AND STATIC APK VERIFICATION PASSED",
+              "Embedded assembly: plugins/NocturneMenu.dll",
+              "Managed bridge: Nocturne.NocturneAndroidBridge (metadata string verified)",
+              "Native overlay: dev.allofus.fusioncore.hooks.NocturneAndroidOverlay (DEX class descriptor verified)",
+              "Lifecycle: GameRuntime DEX class present; source attach/detach wiring verified",
+              "Marker: TMPDIR/nocturne-menu-toggle on both Java and C# sides",
+              "TMPDIR setup: BootstrapActivity cacheDir/fusion-tmp; environment set before managed runtime startup",
+              "NocturneGate.Init(): preserved",
+              "Device interaction test: NOT PERFORMED by GitHub Actions",
+              "Menu input: Android decor button writes a private marker; managed bridge sets NocturneMenu.ToggleRequest directly",
+              "PC MenuKey: unchanged; Android touch button does not simulate or bind to the PC keyboard shortcut",
+              "Harmony: per-type patch isolation prevents one failing patch type from stopping remaining event/join hooks",
+              "",
+              "Android DEX stores compiled Java classes as descriptors in classes*.dex; raw .class files are not expected in the APK.",
+          ]
+          Path("Nocturne-Android-Verification.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
+          print("Verified embedded Nocturne assembly, managed bridge, native overlay DEX class, and lifecycle wiring.")
+          print("NOTE: build/static checks do not prove the floating button's on-device touch behavior.")
           PY
 
           echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
 
-      - name: Upload installable APK
+      - name: Upload APK and verification report
         uses: actions/upload-artifact@v4
         with:
           name: Nocturne-Android-APK
-          path: ${{ steps.verify.outputs.apk_path }}
+          path: |
+            ${{ steps.verify.outputs.apk_path }}
+            Nocturne-Android-Verification.txt
           if-no-files-found: error
           retention-days: 14
