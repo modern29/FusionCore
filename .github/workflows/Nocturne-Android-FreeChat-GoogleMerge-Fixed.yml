@@ -1,6 +1,8 @@
 name: Nocturne Android APK (Native Menu Bridge)
 
 on:
+  push:
+    branches: ["**"]
   workflow_dispatch:
     inputs:
       game_libs_version:
