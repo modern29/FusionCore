@@ -626,25 +626,18 @@ jobs:
 
           selector_path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java")
           selector = selector_path.read_text(encoding="utf-8")
-
-          # Ensure Intent is imported without duplicating an existing import.
           intent_import = "import android.content.Intent;"
           if intent_import not in selector:
-              anchor = "package dev.allofus.fusioncore;"
-              if anchor not in selector:
+              package = "package dev.allofus.fusioncore;"
+              if package not in selector:
                   raise SystemExit("SelectorActivity package declaration was not found")
-              selector = selector.replace(anchor, anchor + "\n\n" + intent_import, 1)
+              selector = selector.replace(package, package + "\n\n" + intent_import, 1)
 
-          # Consume a link shared while the launcher is first opened.
           install_call = "installInnerslothSignInPasteControl((ViewGroup) root);"
           if selector.count(install_call) != 1:
-              raise SystemExit("Expected exactly one installed Innersloth paste-control call")
+              raise SystemExit("Expected exactly one Innersloth paste-control installation call")
           if "handleSharedInnerslothSignInIntent(getIntent());" not in selector:
-              selector = selector.replace(
-                  install_call,
-                  install_call + "\n        handleSharedInnerslothSignInIntent(getIntent());",
-                  1
-              )
+              selector = selector.replace(install_call, install_call + "\n        handleSharedInnerslothSignInIntent(getIntent());", 1)
 
           helper_anchor = "    private void populateList() {"
           helper = r'''    private void handleSharedInnerslothSignInIntent(Intent intent) {
@@ -679,30 +672,26 @@ jobs:
               selector = selector.replace(helper_anchor, helper + helper_anchor, 1)
           selector_path.write_text(selector, encoding="utf-8")
 
-          # Make the launcher receive Android Shares while retaining normal launcher behavior.
           manifest_path = Path("fusionApp/src/main/AndroidManifest.xml")
           tree = ET.parse(manifest_path)
           root = tree.getroot()
           android = "http://schemas.android.com/apk/res/android"
           ET.register_namespace("android", android)
-          ET.register_namespace("tools", "http://schemas.android.com/tools")
-          activity = None
-          for node in root.iter("activity"):
-              if node.attrib.get(f"{{{android}}}name", "").endswith(".SelectorActivity") or node.attrib.get(f"{{{android}}}name") == "dev.allofus.fusioncore.SelectorActivity":
-                  activity = node
-                  break
+          activity = next((node for node in root.iter("activity")
+              if node.attrib.get(f"{{{android}}}name", "").endswith(".SelectorActivity")
+              or node.attrib.get(f"{{{android}}}name") == "dev.allofus.fusioncore.SelectorActivity"), None)
           if activity is None:
               raise SystemExit("SelectorActivity declaration not found in AndroidManifest.xml")
           activity.set(f"{{{android}}}launchMode", "singleTop")
-          has_share_filter = False
+          has_filter = False
           for filt in activity.findall("intent-filter"):
-              actions = [x.attrib.get(f"{{{android}}}name") for x in filt.findall("action")]
-              cats = [x.attrib.get(f"{{{android}}}name") for x in filt.findall("category")]
-              types = [x.attrib.get(f"{{{android}}}mimeType") for x in filt.findall("data")]
-              if "android.intent.action.SEND" in actions and "android.intent.category.DEFAULT" in cats and "text/plain" in types:
-                  has_share_filter = True
+              actions = [e.attrib.get(f"{{{android}}}name") for e in filt.findall("action")]
+              categories = [e.attrib.get(f"{{{android}}}name") for e in filt.findall("category")]
+              mime_types = [e.attrib.get(f"{{{android}}}mimeType") for e in filt.findall("data")]
+              if "android.intent.action.SEND" in actions and "android.intent.category.DEFAULT" in categories and "text/plain" in mime_types:
+                  has_filter = True
                   break
-          if not has_share_filter:
+          if not has_filter:
               filt = ET.SubElement(activity, "intent-filter")
               ET.SubElement(filt, "action", {f"{{{android}}}name": "android.intent.action.SEND"})
               ET.SubElement(filt, "category", {f"{{{android}}}name": "android.intent.category.DEFAULT"})
@@ -710,18 +699,17 @@ jobs:
           ET.indent(tree, space="    ")
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
 
-          # Verify both the receiving code and manifest registration.
           final_selector = selector_path.read_text(encoding="utf-8")
           final_root = ET.parse(manifest_path).getroot()
-          if "Intent.ACTION_SEND" not in final_selector or "LobbyGuardianAuthBridge.setPendingUrl(shared);" not in final_selector:
-              raise SystemExit("Share intent receiver or in-memory login handoff is missing")
-          if not any(
-              "android.intent.action.SEND" in [x.attrib.get(f"{{{android}}}name") for x in a.findall("intent-filter") for x in a.findall("action")]
-              for a in final_root.iter("activity")
-          ):
-              raise SystemExit("Android SEND intent filter was not installed")
-          print("Installed Android text-share intake for official Innersloth sign-in links.")
-          print("Shared URLs are validated and passed to the existing in-memory one-use bridge; they are not written to disk or logs.")
+          registered = any(
+              "android.intent.action.SEND" in [action.attrib.get(f"{{{android}}}name") for filt in act.findall("intent-filter") for action in filt.findall("action")]
+              and "android.intent.category.DEFAULT" in [category.attrib.get(f"{{{android}}}name") for filt in act.findall("intent-filter") for category in filt.findall("category")]
+              and "text/plain" in [data.attrib.get(f"{{{android}}}mimeType") for filt in act.findall("intent-filter") for data in filt.findall("data")]
+              for act in final_root.iter("activity")
+          )
+          if "Intent.ACTION_SEND" not in final_selector or "LobbyGuardianAuthBridge.setPendingUrl(shared);" not in final_selector or not registered:
+              raise SystemExit("Android text-share receiver or manifest registration failed verification")
+          print("Installed and verified Android text-share intake for official Innersloth sign-in links.")
           PYTHON
 
       - name: Verify launcher and game login wiring before compilation
