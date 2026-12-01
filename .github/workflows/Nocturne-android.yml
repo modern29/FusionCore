@@ -183,8 +183,8 @@ jobs:
           if chat_source.count("box.caretPos") != 2:
               raise SystemExit("Expected exactly two legacy caretPos references")
           gfx_source = player_gfx.read_text(encoding="utf-8-sig")
-          if gfx_source.count("PlayerPoster.W") != 1:
-              raise SystemExit("Expected exactly one PlayerPoster.W dependency")
+          if gfx_source.count("PlayerPoster.W") != 2:
+              raise SystemExit("Expected exactly two PlayerPoster.W dependencies")
 
           tree = ET.parse(project)
           xml = tree.getroot()
@@ -415,7 +415,7 @@ jobs:
                   raise SystemExit(f"Required Nocturne menu component was removed: {required}")
 
           chat_source = chat_source.replace("box.caretPos", "cur.Length")
-          gfx_source = gfx_source.replace("PlayerPoster.W", "300f", 1)
+          gfx_source = gfx_source.replace("PlayerPoster.W", "300f")
 
           pg = xml.find("PropertyGroup")
           for tag, value in (
