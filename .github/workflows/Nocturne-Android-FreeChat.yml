@@ -710,56 +710,40 @@ jobs:
           set -euo pipefail
           python3 - <<'PYTHON'
           from pathlib import Path
-          import base64, zlib
+          import base64, zlib, re
 
-          # The previous compressed payload was truncated and could not be decompressed.
-          # Install the Android in-memory handoff directly.
-          login_source = r'''using System;
-          using UnityEngine;
+          # Exact GoogleMergeLogin implementation from LobbyGuardian v3.1,
+          # namespaced for Nocturne and driven by a Unity Update adapter.
+          # Pull the exact full Google Merge payload from the known-good workflow
+          # revision instead of embedding a fragile/truncatable copy here.
+          import urllib.request
 
-          namespace Nocturne;
+          KNOWN_GOOD_WORKFLOW_URL = (
+              "https://raw.githubusercontent.com/modern29/FusionCore/"
+              "00bae73d17902c1a74b2a025c8ac261e4143ed99/"
+              ".github/workflows/Nocturne-Android-FreeChat.yml"
+          )
+          remote_workflow = urllib.request.urlopen(KNOWN_GOOD_WORKFLOW_URL, timeout=30).read().decode("utf-8")
+          payload_match = re.search(
+              r'login_source\s*=\s*zlib\.decompress\(base64\.b64decode\(\s*"([A-Za-z0-9+/=]+)"\s*\)\)',
+              remote_workflow,
+          )
+          if not payload_match:
+              raise SystemExit("Known-good Google Merge payload was not found")
+          encoded_login = payload_match.group(1)
+          if len(encoded_login) < 5000 or len(encoded_login) % 4 != 0:
+              raise SystemExit(f"Known-good Google Merge payload is invalid/truncated: {len(encoded_login)} chars")
+          login_source = zlib.decompress(base64.b64decode(encoded_login)).decode("utf-8")
 
-          public static class NocturneGoogleMergeLogin
-          {
-          private static string _pendingUrl;
+          # AndroidJavaClass does not implement IDisposable in the Android interop runtime.
+          login_source = re.sub(
+              r'using var (\w+) = new AndroidJavaClass\(',
+              r'var \1 = new AndroidJavaClass(',
+              login_source,
+          )
+          if "NocturneGoogleMergeLogin" not in login_source:
+              raise SystemExit("Decoded Google Merge source is not the expected implementation")
 
-          public static void Tick()
-          {
-          string value = consumePendingUrl();
-          if (string.IsNullOrWhiteSpace(value)) return;
-          _pendingUrl = value;
-          NocturnePlugin.Logger?.LogInfo("Google Merge sign-in link received in memory; no URL was persisted.");
-          }
-
-          public static string consumePendingUrl()
-          {
-          try
-          {
-          var bridge = new AndroidJavaClass("dev.allofus.fusioncore.LobbyGuardianAuthBridge");
-          return bridge.CallStatic<string>("consumePendingUrl") ?? string.Empty;
-          }
-          catch (Exception error)
-          {
-          NocturnePlugin.Logger?.LogError("Google Merge Android handoff failed: " + error.Message);
-          return string.Empty;
-          }
-          }
-
-          public static bool TryGetPendingUrl(out string value)
-          {
-          value = _pendingUrl;
-          return !string.IsNullOrWhiteSpace(value);
-          }
-          }
-
-          public sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour
-          {
-          public void Update()
-          {
-          NocturneGoogleMergeLogin.Tick();
-          }
-          }
-          '''
           login_path = Path("nocturne-src/src/Core/NocturneGoogleMergeLogin.cs")
           if login_path.exists():
               raise SystemExit(f"Unexpected existing login source: {login_path}")
