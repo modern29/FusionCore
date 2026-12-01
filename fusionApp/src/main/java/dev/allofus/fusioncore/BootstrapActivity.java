@@ -1,3 +1,4 @@
+
 name: Nocturne Android APK (Menu Fix)
 
 on:
@@ -27,14 +28,49 @@ jobs:
       - name: Checkout FusionCore
         uses: actions/checkout@v4
 
-      - name: Restore Android BootstrapActivity source
+      - name: Restore and patch Android BootstrapActivity
         shell: bash
         run: |
           set -euo pipefail
-          curl --fail --location --silent --show-error https://raw.githubusercontent.com/modern29/FusionCore/9ab574aa8759c29b34a7a2ad1af5260237d52e0/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java --output fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
-          grep -q 'configureRuntimeTempDirectory' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
-          grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
-          echo "Restored known-good BootstrapActivity.java."
+          FILE="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+
+          curl --fail --location --silent --show-error \
+            https://raw.githubusercontent.com/modern29/FusionCore/9ab574aa8759c29b34a7a2ad1af5260237d52e0/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java \
+            --output "$FILE"
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
+          s = p.read_text(encoding="utf-8")
+
+          anchor = '            Os.setenv("TEMP", path, true);'
+
+          addition = anchor + '''
+                      // MonoMod must use writable app-private cache storage.
+                      File monoModCache = new File(path, ".cache");
+                      if (!monoModCache.isDirectory() && !monoModCache.mkdirs()) {
+                          throw new IOException("Cannot create MonoMod cache: "
+                                  + monoModCache.getAbsolutePath());
+                      }
+
+                      Os.setenv("HOME", path, true);
+                      Os.setenv("XDG_CACHE_HOME", monoModCache.getAbsolutePath(), true);
+
+                      Log.i(TAG, "MonoMod HOME=" + path);
+                      Log.i(TAG, "MonoMod cache=" + monoModCache.getAbsolutePath());'''
+
+          if s.count(anchor) != 1:
+              raise SystemExit("Bootstrap environment patch anchor mismatch")
+
+          if 'Os.setenv("XDG_CACHE_HOME"' not in s:
+              s = s.replace(anchor, addition, 1)
+
+          p.write_text(s, encoding="utf-8")
+          PY
+
+          grep -q 'Os.setenv("HOME"' "$FILE"
+          grep -q 'Os.setenv("XDG_CACHE_HOME"' "$FILE"
 
       - name: Extract supplied Android interop assemblies
         shell: bash
