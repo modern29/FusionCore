@@ -816,40 +816,33 @@ jobs:
               raise SystemExit("Refusing the superseded v3.2 JNI implementation.")
 
           declarations = runner_pattern.findall(login_source)
-          if len(declarations) > 1:
+          if declarations:
               raise SystemExit(
-                  f"Expected at most one runner declaration before repair; found {len(declarations)}."
+                  "The login implementation unexpectedly already contains a runner declaration; "
+                  "refusing to nest or duplicate the Unity component."
               )
-
-          if len(declarations) == 0:
-              runner = (
-                  "\n\n"
-                  "    internal sealed class NocturneGoogleMergeLoginRunner : UnityEngine.MonoBehaviour\n"
-                  "    {\n"
-                  "        private void Update()\n"
-                  "        {\n"
-                  "            NocturneGoogleMergeLogin.Tick();\n"
-                  "        }\n"
-                  "    }\n"
-              )
-              close = login_source.rfind("}")
-              if close < 0:
-                  raise SystemExit("Could not find namespace closing brace in adapted login source.")
-              login_source = login_source[:close] + runner + login_source[close:]
-
-          final_declarations = runner_pattern.findall(login_source)
-          if len(final_declarations) != 1:
-              raise SystemExit(
-                  "Generated login source must contain exactly one "
-                  "class NocturneGoogleMergeLoginRunner declaration."
-              )
-          if login_source.count("NocturneGoogleMergeLogin.Tick();") != 1:
-              raise SystemExit(
-                  "Expected exactly one NocturneGoogleMergeLogin.Tick(); call in the Unity runner."
-              )
+          if not re.search(r"\bstatic\s+void\s+Tick\s*\(", login_source):
+              raise SystemExit("NocturneGoogleMergeLogin.Tick() is missing.")
           if not login_source.rstrip().endswith("}"):
               raise SystemExit("Generated login source has an invalid closing-brace ending.")
 
+          # Keep the Unity component in its own file so it is a top-level
+          # Nocturne.Core type, not accidentally nested inside the login class.
+          runner_path = source_root / "Core/NocturneGoogleMergeLoginRunner.cs"
+          runner_source = (
+              "using UnityEngine;\n"
+              "namespace Nocturne.Core\n"
+              "{\n"
+              "    internal sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour\n"
+              "    {\n"
+              "        private void Update()\n"
+              "        {\n"
+              "            NocturneGoogleMergeLogin.Tick();\n"
+              "        }\n"
+              "    }\n"
+              "}\n"
+          )
+          runner_path.write_text(runner_source, encoding="utf-8")
           login_path.write_text(login_source, encoding="utf-8")
           print("PASS: v3.3 login source installed.")
           print("PASS: NocturneGoogleMergeLogin.Tick() method exists.")
@@ -897,8 +890,9 @@ jobs:
 
           root = Path("nocturne-src/src")
           login_path = root / "Core/NocturneGoogleMergeLogin.cs"
-          if not login_path.is_file():
-              raise SystemExit("ERROR: generated NocturneGoogleMergeLogin.cs is missing.")
+          runner_path = root / "Core/NocturneGoogleMergeLoginRunner.cs"
+          if not login_path.is_file() or not runner_path.is_file():
+              raise SystemExit("ERROR: login implementation or separate runner source file is missing.")
 
           pattern = re.compile(
               r"(?m)^\s*(?:(?:public|internal|private|protected|abstract|sealed|static|partial)\s+)*"
@@ -910,19 +904,21 @@ jobs:
               for _ in pattern.finditer(source):
                   declarations.append(path.resolve())
 
-          if len(declarations) != 1 or declarations[0] != login_path.resolve():
+          if len(declarations) != 1 or declarations[0] != runner_path.resolve():
               rendered = ", ".join(str(p) for p in declarations) or "(none)"
               raise SystemExit(
-                  "ERROR: expected exactly one NocturneGoogleMergeLoginRunner declaration "
-                  "in NocturneGoogleMergeLogin.cs; found: " + rendered
+                  "ERROR: expected exactly one top-level NocturneGoogleMergeLoginRunner "
+                  "in NocturneGoogleMergeLoginRunner.cs; found: " + rendered
               )
 
           login = login_path.read_text(encoding="utf-8-sig")
+          runner = runner_path.read_text(encoding="utf-8-sig")
           checks = {
-              "Nocturne.Core namespace": bool(re.search(r"\bnamespace\s+Nocturne\.Core\b", login)),
+              "Nocturne.Core namespace": bool(re.search(r"\bnamespace\s+Nocturne\.Core\b", runner)),
               "Tick method": bool(re.search(r"\bstatic\s+void\s+Tick\s*\(", login)),
-              "Unity Update call": login.count("NocturneGoogleMergeLogin.Tick();") == 1,
+              "Unity Update call": runner.count("NocturneGoogleMergeLogin.Tick();") == 1,
               "v3.3 handoff marker": "LOBBYGUARDIAN_PENDING_LOGIN" in login,
+              "Runner is a separate top-level source file": runner.lstrip().startswith("using UnityEngine;"),
           }
           failed = [name for name, passed in checks.items() if not passed]
           for name, passed in checks.items():
@@ -942,6 +938,7 @@ jobs:
           plugin = Path("nocturne-src/src/Core/NocturnePlugin.cs").read_text(encoding="utf-8")
           bridge = Path("nocturne-src/src/Core/NocturneAndroidBridge.cs").read_text(encoding="utf-8")
           login = Path("nocturne-src/src/Core/NocturneGoogleMergeLogin.cs").read_text(encoding="utf-8")
+          runner = Path("nocturne-src/src/Core/NocturneGoogleMergeLoginRunner.cs").read_text(encoding="utf-8")
           auth_bridge = Path("fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java").read_text(encoding="utf-8")
           selector = Path("fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java").read_text(encoding="utf-8")
           menu = Path("nocturne-src/src/Menu/NocturneMenu.cs").read_text(encoding="utf-8-sig")
@@ -955,7 +952,7 @@ jobs:
               "Android bridge tracked": plugin.count("AddTracked<NocturneAndroidBridge>();") == 1,
               "Bridge registration before gate": plugin.index("AddTracked<NocturneAndroidBridge>();") < plugin.index("NocturneGate.Init();"),
               "Google Merge login runner registered": plugin.count("AddTracked<NocturneGoogleMergeLoginRunner>();") == 1,
-              "LobbyGuardian v3.3 login logic": "NocturneGoogleMergeLogin.Tick();" in login and "LOBBYGUARDIAN_PENDING_LOGIN" in login,
+              "LobbyGuardian v3.3 login logic": "NocturneGoogleMergeLogin.Tick();" in login and "LOBBYGUARDIAN_PENDING_LOGIN" in login and "NocturneGoogleMergeLogin.Tick();" in runner,
               "v3.3 Android one-use bridge": "setPendingUrl" in auth_bridge,
               "Launcher Paste & Use control": "Paste & Use Link" in selector and "LobbyGuardianAuthBridge.setPendingUrl(value);" in selector,
               "Original Nocturne menu retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
