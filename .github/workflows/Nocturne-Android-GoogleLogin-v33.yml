@@ -1,5 +1,4 @@
-
-name: Port LobbyGuardian v3.3 Google Login to Nocturne
+name: Port LobbyGuardian v3.3 Google Login to Nocturne (Auto Build)
 
 on:
   workflow_dispatch:
@@ -54,7 +53,19 @@ jobs:
           git cat-file -e "${BASELINE_COMMIT}:${TARGET_WORKFLOW}"
           git show "${BASELINE_COMMIT}:${TARGET_WORKFLOW}" > "$TARGET_WORKFLOW"
           grep -Fq "name: Nocturne Android APK (Native Menu Bridge)" "$TARGET_WORKFLOW"
-          echo "Restored the original Nocturne APK build workflow."
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          path = Path(".github/workflows/Nocturne-Android-FreeChat-GoogleMerge-Fixed.yml")
+          workflow = path.read_text(encoding="utf-8")
+          needle = "on:\n  workflow_dispatch:\n"
+          replacement = "on:\n  push:\n    branches: [\"**\"]\n  workflow_dispatch:\n"
+          if workflow.count(needle) != 1:
+              raise SystemExit("Expected exactly one top-level workflow_dispatch trigger in the restored APK workflow.")
+          workflow = workflow.replace(needle, replacement, 1)
+          path.write_text(workflow, encoding="utf-8")
+          print("Added push trigger so the committed APK workflow starts automatically; manual dispatch retained.")
+          PYTHON
+          echo "Restored the original Nocturne APK build workflow and enabled automatic push triggering."
 
       - name: Insert exact LobbyGuardian v3.3 login and handoff steps
         shell: bash
@@ -347,14 +358,11 @@ jobs:
           git commit -m "Port tested LobbyGuardian v3.3 Google login to Nocturne"
           git push origin "HEAD:$GITHUB_REF_NAME"
 
-      - name: Start Nocturne Android APK build
-        env:
-          GH_TOKEN: ${{ secrets.WORKFLOW_PAT }}
+      - name: Confirm automatic Nocturne Android APK build trigger
         shell: bash
         run: |
           set -euo pipefail
-          gh workflow run "$TARGET_WORKFLOW_FILE" \
-            --ref "$GITHUB_REF_NAME" \
-            -f "game_libs_version=$GAME_LIBS_VERSION"
-          echo "Dispatched the Nocturne Android APK build."
+          grep -Fq 'push:' "$TARGET_WORKFLOW"
+          grep -Fq 'branches: ["**"]' "$TARGET_WORKFLOW"
+          echo "The APK workflow was committed to $GITHUB_REF_NAME. GitHub Actions will start it from the push event; no workflow_dispatch API call is made."
           echo "https://github.com/$GITHUB_REPOSITORY/actions/workflows/Nocturne-Android-FreeChat-GoogleMerge-Fixed.yml"
