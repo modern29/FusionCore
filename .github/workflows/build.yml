@@ -2,64 +2,133 @@ name: Android CI
 
 on:
   push:
-    branches: [ "main" ]
-    tags: [ "*" ]
+    branches:
+      - main
+    tags:
+      - "*"
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fusioncore-android-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      # This exact historical commit contains the verified Java source.
+      # Do not replace it with commit 9ab574a...; that copy is corrupted.
+      - name: Restore verified BootstrapActivity.java
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SOURCE_URL="https://raw.githubusercontent.com/modern29/FusionCore/af005a17a439226176ab49efe6db7223dd31dbc7/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+          TARGET="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+          EXPECTED_BLOB_SHA="1b305468aa2ec6d0a53cc2ff9a197ed0f25930bb"
+
+          mkdir -p "$(dirname "$TARGET")"
+          curl --fail --location --silent --show-error --retry 3 "$SOURCE_URL" --output "$TARGET"
+
+          test -s "$TARGET"
+          ACTUAL_BLOB_SHA="$(git hash-object "$TARGET")"
+          if [[ "$ACTUAL_BLOB_SHA" != "$EXPECTED_BLOB_SHA" ]]; then
+            echo "::error::Restored BootstrapActivity.java does not match the verified Git blob."
+            echo "Expected: $EXPECTED_BLOB_SHA"
+            echo "Actual:   $ACTUAL_BLOB_SHA"
+            exit 1
+          fi
+
+          if grep -Eq '^(name|on|jobs|steps):[[:space:]]' "$TARGET"; then
+            echo "::error::YAML workflow content was found in BootstrapActivity.java."
+            exit 1
+          fi
+
+          grep -Fqx 'package dev.allofus.fusioncore;' "$TARGET"
+          grep -Eq 'public[[:space:]]+class[[:space:]]+BootstrapActivity[[:space:]]+extends[[:space:]]+AppCompatActivity' "$TARGET"
+
+          echo "Verified BootstrapActivity.java restored from the approved source commit."
+          head -n 5 "$TARGET"
+
+      - name: Verify Android Gradle project structure
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f fusionApp/build.gradle.kts
+          test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.properties
+          grep -Fq 'include(":fusionApp")' settings.gradle.kts
+          grep -Fq 'namespace = "dev.allofus.fusioncore"' fusionApp/build.gradle.kts
+          chmod +x ./gradlew
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
-          distribution: 'temurin'
-          java-version: '17'
+          distribution: temurin
+          java-version: "17"
 
-      - name: Setup Gradle
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v5
 
-      - name: Make gradlew executable
-        run: chmod +x gradlew
+      - name: Build FusionCore debug APK
+        run: ./gradlew :fusionApp:assembleDebug --stacktrace
 
-      - name: Build Debug APK
-        if: github.ref_type != 'tag'
-        run: ./gradlew assembleDebug
+      - name: Upload FusionCore debug APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: fusioncore-debug-${{ github.run_number }}
+          path: fusionApp/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
 
-      - name: Decode keystore
+      # Keep the existing tag/release flow: signed release APK + GitHub Release.
+      - name: Decode release keystore
         if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > ${{ runner.temp }}/keystore.jks
+          set -euo pipefail
+          if [[ -z "${KEYSTORE_BASE64:-}" ]]; then
+            echo "::error::KEYSTORE_BASE64 secret is required for tag builds."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/keystore.jks"
+          test -s "$RUNNER_TEMP/keystore.jks"
 
-      - name: Build Release APK
+      - name: Build FusionCore release APK
         if: github.ref_type == 'tag'
-        run: ./gradlew assembleRelease
+        run: ./gradlew :fusionApp:assembleRelease --stacktrace
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/keystore.jks
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
-      - name: Upload Debug APK
-        if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v6
-        with:
-          name: fusionApp-debug
-          path: fusionApp/build/outputs/apk/debug/*.apk
-
-      - name: Upload Release APK
+      - name: Upload FusionCore release APK
         if: github.ref_type == 'tag'
         uses: actions/upload-artifact@v6
         with:
-          name: fusionApp-release-${{ github.ref_name }}
+          name: fusioncore-release-${{ github.ref_name }}
           path: fusionApp/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
 
-      - uses: softprops/action-gh-release@v2
+      - name: Publish draft GitHub Release
         if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
         with:
           draft: true
           files: fusionApp/build/outputs/apk/release/*.apk
