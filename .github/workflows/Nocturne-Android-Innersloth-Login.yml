@@ -616,6 +616,159 @@ jobs:
           print("PASS: clipboard/input accepts only HTTPS accounts.innersloth.com links with a token query.")
           PY
 
+      - name: Add Android browser Share handoff for Innersloth sign-in
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          selector_path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java")
+          selector = selector_path.read_text(encoding="utf-8")
+
+          # Ensure Intent is imported without duplicating an existing import.
+          intent_import = "import android.content.Intent;"
+          if intent_import not in selector:
+              anchor = "package dev.allofus.fusioncore;"
+              if anchor not in selector:
+                  raise SystemExit("SelectorActivity package declaration was not found")
+              selector = selector.replace(anchor, anchor + "\n\n" + intent_import, 1)
+
+          # Consume a link shared while the launcher is first opened.
+          install_call = "installInnerslothSignInPasteControl((ViewGroup) root);"
+          if selector.count(install_call) != 1:
+              raise SystemExit("Expected exactly one installed Innersloth paste-control call")
+          if "handleSharedInnerslothSignInIntent(getIntent());" not in selector:
+              selector = selector.replace(
+                  install_call,
+                  install_call + "\n        handleSharedInnerslothSignInIntent(getIntent());",
+                  1
+              )
+
+          helper_anchor = "    private void populateList() {"
+          helper = r'''    private void handleSharedInnerslothSignInIntent(Intent intent) {
+              if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
+              String shared = null;
+              try {
+                  CharSequence extra = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                  if (extra != null) shared = extra.toString().trim();
+              } catch (RuntimeException ignored) {
+                  // Ignore malformed share payloads; never log the supplied URL.
+              }
+              if (isInnerslothSignInLink(shared)) {
+                  LobbyGuardianAuthBridge.setPendingUrl(shared);
+                  Toast.makeText(this, "Innersloth sign-in link received. Launch Among Us from the game list.", Toast.LENGTH_LONG).show();
+              } else {
+                  Toast.makeText(this, "That shared text is not a valid Innersloth sign-in link.", Toast.LENGTH_LONG).show();
+              }
+              intent.removeExtra(Intent.EXTRA_TEXT);
+          }
+
+          @Override
+          protected void onNewIntent(Intent intent) {
+              super.onNewIntent(intent);
+              setIntent(intent);
+              handleSharedInnerslothSignInIntent(intent);
+          }
+
+          '''
+          if "private void handleSharedInnerslothSignInIntent(Intent intent)" not in selector:
+              if selector.count(helper_anchor) != 1:
+                  raise SystemExit("SelectorActivity helper insertion anchor changed")
+              selector = selector.replace(helper_anchor, helper + helper_anchor, 1)
+          selector_path.write_text(selector, encoding="utf-8")
+
+          # Make the launcher receive Android Shares while retaining normal launcher behavior.
+          manifest_path = Path("fusionApp/src/main/AndroidManifest.xml")
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+          android = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", android)
+          ET.register_namespace("tools", "http://schemas.android.com/tools")
+          activity = None
+          for node in root.iter("activity"):
+              if node.attrib.get(f"{{{android}}}name", "").endswith(".SelectorActivity") or node.attrib.get(f"{{{android}}}name") == "dev.allofus.fusioncore.SelectorActivity":
+                  activity = node
+                  break
+          if activity is None:
+              raise SystemExit("SelectorActivity declaration not found in AndroidManifest.xml")
+          activity.set(f"{{{android}}}launchMode", "singleTop")
+          has_share_filter = False
+          for filt in activity.findall("intent-filter"):
+              actions = [x.attrib.get(f"{{{android}}}name") for x in filt.findall("action")]
+              cats = [x.attrib.get(f"{{{android}}}name") for x in filt.findall("category")]
+              types = [x.attrib.get(f"{{{android}}}mimeType") for x in filt.findall("data")]
+              if "android.intent.action.SEND" in actions and "android.intent.category.DEFAULT" in cats and "text/plain" in types:
+                  has_share_filter = True
+                  break
+          if not has_share_filter:
+              filt = ET.SubElement(activity, "intent-filter")
+              ET.SubElement(filt, "action", {f"{{{android}}}name": "android.intent.action.SEND"})
+              ET.SubElement(filt, "category", {f"{{{android}}}name": "android.intent.category.DEFAULT"})
+              ET.SubElement(filt, "data", {f"{{{android}}}mimeType": "text/plain"})
+          ET.indent(tree, space="    ")
+          tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+
+          # Verify both the receiving code and manifest registration.
+          final_selector = selector_path.read_text(encoding="utf-8")
+          final_root = ET.parse(manifest_path).getroot()
+          if "Intent.ACTION_SEND" not in final_selector or "LobbyGuardianAuthBridge.setPendingUrl(shared);" not in final_selector:
+              raise SystemExit("Share intent receiver or in-memory login handoff is missing")
+          if not any(
+              "android.intent.action.SEND" in [x.attrib.get(f"{{{android}}}name") for x in a.findall("intent-filter") for x in a.findall("action")]
+              for a in final_root.iter("activity")
+          ):
+              raise SystemExit("Android SEND intent filter was not installed")
+          print("Installed Android text-share intake for official Innersloth sign-in links.")
+          print("Shared URLs are validated and passed to the existing in-memory one-use bridge; they are not written to disk or logs.")
+          PYTHON
+
+      - name: Verify launcher and game login wiring before compilation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          selector = Path("fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java").read_text(encoding="utf-8")
+          auth = Path("fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java").read_text(encoding="utf-8")
+          login = Path("nocturne-src/src/Core/NocturneGoogleMergeLogin.cs").read_text(encoding="utf-8-sig")
+          runner = Path("nocturne-src/src/Core/NocturneGoogleMergeLoginRunner.cs").read_text(encoding="utf-8-sig")
+          plugin = Path("nocturne-src/src/Core/NocturnePlugin.cs").read_text(encoding="utf-8-sig")
+          managed_bridge = Path("nocturne-src/src/Core/NocturneAndroidBridge.cs").read_text(encoding="utf-8-sig")
+          overlay = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/NocturneAndroidOverlay.java").read_text(encoding="utf-8")
+          runtime = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/GameRuntime.java").read_text(encoding="utf-8")
+          bootstrap = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java").read_text(encoding="utf-8")
+
+          checks = {
+              "Visible paste button is created in SelectorActivity": "Paste & Use Link" in selector and "installInnerslothSignInPasteControl((ViewGroup) root);" in selector,
+              "Legacy off-layout button removed": "mergeButton.setOnClickListener" not in selector and selector.count("Paste & Use Link") == 1,
+              "Clipboard and manual field both supported": "ClipboardManager" in selector and "Paste Innersloth sign-in link" in selector,
+              "Official HTTPS host validated": '"accounts.innersloth.com".equalsIgnoreCase(uri.getHost())' in selector,
+              "Token query required": 'uri.getQueryParameter("token")' in selector,
+              "Launcher sends URL to v3.3 bridge": "LobbyGuardianAuthBridge.setPendingUrl(value);" in selector and "setPendingUrl(String" in auth,
+              "Android browser Share intent feeds the same one-use bridge": "Intent.ACTION_SEND" in selector and "handleSharedInnerslothSignInIntent(getIntent());" in selector and "LobbyGuardianAuthBridge.setPendingUrl(shared);" in selector,
+              "SelectorActivity is registered for text/plain shares": "android.intent.action.SEND" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8") and "text/plain" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8") and "android:launchMode=\"singleTop\"" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8"),
+              "v3.3 one-use pending handoff": "LOBBYGUARDIAN_PENDING_LOGIN" in login and "EmptyJniArgumentArray" not in login,
+              "Unity runner calls Tick once": runner.count("NocturneGoogleMergeLogin.Tick();") == 1,
+              "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1,
+              "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
+              "Android native button writes to TMPDIR": 'Os.getenv("TMPDIR")' in overlay and 'new File(tempPath, MARKER)' in overlay,
+              "Managed bridge reads same TMPDIR marker": 'Environment.GetEnvironmentVariable("TMPDIR")' in managed_bridge and '"nocturne-menu-toggle"' in managed_bridge,
+              "Bootstrap configures app-private TMPDIR": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap and 'Os.setenv("TMPDIR", path, true)' in bootstrap,
+              "GameRuntime attaches/detaches overlay": "NocturneAndroidOverlay.attach(activity);" in runtime and "NocturneAndroidOverlay.detach(activity);" in runtime,
+              "Harmony patches isolated per type": "_harmony.PatchAll(patchType);" in plugin and "Skipped incompatible Harmony patch type" in plugin,
+          }
+          for label, passed in checks.items():
+              print(("PASS: " if passed else "FAIL: ") + label)
+          failed = [label for label, passed in checks.items() if not passed]
+          if failed:
+              raise SystemExit("Login wiring verification failed: " + ", ".join(failed))
+          print("All launcher-to-plugin login wiring checks passed.")
+          PY
+
       - name: Restore and resolve Android interop references
         shell: bash
         run: |
@@ -878,49 +1031,6 @@ jobs:
           if "NocturneAndroidOverlay.detach(activity)" not in final_source:
               raise SystemExit("Native menu detach hook was not installed")
           print("Installed native Android Nocturne menu button and lifecycle hooks.")
-          PY
-
-      - name: Verify launcher and game login wiring before compilation
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          selector = Path("fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java").read_text(encoding="utf-8")
-          auth = Path("fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java").read_text(encoding="utf-8")
-          login = Path("nocturne-src/src/Core/NocturneGoogleMergeLogin.cs").read_text(encoding="utf-8-sig")
-          runner = Path("nocturne-src/src/Core/NocturneGoogleMergeLoginRunner.cs").read_text(encoding="utf-8-sig")
-          plugin = Path("nocturne-src/src/Core/NocturnePlugin.cs").read_text(encoding="utf-8-sig")
-          managed_bridge = Path("nocturne-src/src/Core/NocturneAndroidBridge.cs").read_text(encoding="utf-8-sig")
-          overlay = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/NocturneAndroidOverlay.java").read_text(encoding="utf-8")
-          runtime = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/GameRuntime.java").read_text(encoding="utf-8")
-          bootstrap = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java").read_text(encoding="utf-8")
-
-          checks = {
-              "Visible paste button is created in SelectorActivity": "Paste & Use Link" in selector and "installInnerslothSignInPasteControl((ViewGroup) root);" in selector,
-              "Legacy off-layout button removed": "mergeButton.setOnClickListener" not in selector and selector.count("Paste & Use Link") == 1,
-              "Clipboard and manual field both supported": "ClipboardManager" in selector and "Paste Innersloth sign-in link" in selector,
-              "Official HTTPS host validated": '"accounts.innersloth.com".equalsIgnoreCase(uri.getHost())' in selector,
-              "Token query required": 'uri.getQueryParameter("token")' in selector,
-              "Launcher sends URL to v3.3 bridge": "LobbyGuardianAuthBridge.setPendingUrl(value);" in selector and "setPendingUrl(String" in auth,
-              "v3.3 one-use pending handoff": "LOBBYGUARDIAN_PENDING_LOGIN" in login and "EmptyJniArgumentArray" not in login,
-              "Unity runner calls Tick once": runner.count("NocturneGoogleMergeLogin.Tick();") == 1,
-              "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1,
-              "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
-              "Android native button writes to TMPDIR": 'Os.getenv("TMPDIR")' in overlay and 'new File(runtimeRoot, MARKER)' in overlay,
-              "Managed bridge reads same TMPDIR marker": 'Environment.GetEnvironmentVariable("TMPDIR")' in managed_bridge and '"nocturne-menu-toggle"' in managed_bridge,
-              "Bootstrap configures app-private TMPDIR": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap and 'Os.setenv("TMPDIR", path, true)' in bootstrap,
-              "GameRuntime attaches/detaches overlay": "NocturneAndroidOverlay.attach(activity);" in runtime and "NocturneAndroidOverlay.detach(activity);" in runtime,
-              "Harmony patches isolated per type": "_harmony.PatchAll(patchType);" in plugin and "Skipped incompatible Harmony patch type" in plugin,
-          }
-          for label, passed in checks.items():
-              print(("PASS: " if passed else "FAIL: ") + label)
-          failed = [label for label, passed in checks.items() if not passed]
-          if failed:
-              raise SystemExit("Login wiring verification failed: " + ", ".join(failed))
-          print("All launcher-to-plugin login wiring checks passed.")
           PY
 
       - name: Use preinstalled Java toolchain in CI
