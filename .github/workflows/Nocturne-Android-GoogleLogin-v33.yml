@@ -66,10 +66,11 @@ jobs:
           target = Path(".github/workflows/Nocturne-Android-FreeChat-GoogleMerge-Fixed.yml")
           source = target.read_text(encoding="utf-8")
 
-          # This is the actual step name in the pinned baseline workflow.
+          # Match standalone YAML step lines only, not marker strings embedded in scripts.
           bridge_marker = "      - name: Make Google Merge handoff persistent across Android activity/process boundaries"
           verify_marker = "      - name: Verify source patches before compiling"
-          if source.count(bridge_marker) != 1 or source.count(verify_marker) != 1:
+          source_lines = source.splitlines()
+          if source_lines.count(bridge_marker) != 1 or source_lines.count(verify_marker) != 1:
               raise SystemExit(
                   "Expected exactly one Nocturne handoff step and one source-verification step; "
                   "the baseline workflow may have changed."
