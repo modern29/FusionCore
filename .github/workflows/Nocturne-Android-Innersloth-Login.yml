@@ -390,14 +390,14 @@ jobs:
           plugin = root / "NocturnePlugin.cs"
           bridge = root / "NocturneAndroidBridge.cs"
           source = plugin.read_text(encoding="utf-8-sig")
-          anchor = "            AddTracked<NocturneMenuButton>();"
-          if source.count(anchor) != 1:
-              raise SystemExit("Expected exactly one NocturneMenuButton registration")
-          source = source.replace(
-              anchor,
-              anchor + "\n            AddTracked<NocturneAndroidBridge>();",
-              1,
-          )
+          import re
+          matches = list(re.finditer(r"^([ \t]*)AddTracked<NocturneMenuButton>\(\);", source, re.M))
+          if len(matches) != 1:
+              raise SystemExit(f"Expected exactly one NocturneMenuButton registration, found {len(matches)}")
+          m = matches[0]
+          indent = m.group(1)
+          if "AddTracked<NocturneAndroidBridge>();" not in source:
+              source = source[:m.end()] + "\n" + indent + "AddTracked<NocturneAndroidBridge>();" + source[m.end():]
           plugin.write_text(source, encoding="utf-8")
 
           bridge_source = r'''using System;
@@ -576,10 +576,11 @@ jobs:
           if plain in plugin and qualified not in plugin:
               plugin = plugin.replace(plain, qualified, 1)
           elif qualified not in plugin:
-              anchor = "            AddTracked<NocturneAndroidBridge>();"
-              if plugin.count(anchor) != 1:
-                  raise SystemExit("Cannot register login runner: expected one Android bridge registration")
-              plugin = plugin.replace(anchor, anchor + "\n            " + qualified, 1)
+              bridge_matches = list(re.finditer(r"^([ \t]*)AddTracked<NocturneAndroidBridge>\(\);", plugin, re.M))
+              if len(bridge_matches) != 1:
+                  raise SystemExit(f"Cannot register login runner: expected one Android bridge registration, found {len(bridge_matches)}")
+              bm = bridge_matches[0]
+              plugin = plugin[:bm.end()] + "\n" + bm.group(1) + qualified + plugin[bm.end():]
           if plugin.count(qualified) != 1:
               raise SystemExit("Google Merge runner registration is not unique")
           plugin_path.write_text(plugin, encoding="utf-8")
