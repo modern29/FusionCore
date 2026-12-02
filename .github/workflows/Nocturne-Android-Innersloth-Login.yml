@@ -483,6 +483,220 @@ jobs:
           print("Restored the full Google Merge source and its required imports from the pinned baseline.")
           PY
 
+      - name: Install Innersloth paste control and exact v3.3 one-use login handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import base64
+          import re
+          import urllib.request
+          import zlib
+
+          ref = "a1944bb20269e5fc8a391e01b1997c6e57dfffb3"
+          url = f"https://raw.githubusercontent.com/modern29/FusionCore/{ref}/.github/workflows/lobbyguardian-v415-quick-votes-state-rejoin.yml"
+          raw = urllib.request.urlopen(url, timeout=60).read().decode("utf-8")
+
+          def extract_payload(step_name):
+              start = raw.find(step_name)
+              if start < 0:
+                  raise SystemExit(f"Pinned reference step missing: {step_name}")
+              end = raw.find("\n      - name:", start + len(step_name))
+              section = raw[start:] if end < 0 else raw[start:end]
+              match = re.search(r"base64\.b64decode\(\s*'+\s*(.*?)\s*'+\s*\)", section, re.S)
+              if not match:
+                  raise SystemExit(f"Compressed source payload missing from: {step_name}")
+              encoded = re.sub(r"\s+", "", match.group(1))
+              return zlib.decompress(base64.b64decode(encoded)).decode("utf-8")
+
+          # v3.3 login parser: handles the real Google merge URL query (store=google&token=...).
+          login_source = extract_payload("Replace unsupported JNI bridge with one-use process handoff (v3.3)")
+          login_source = login_source.replace("namespace LobbyGuardian.Plugin", "namespace Nocturne.Core")
+          login_source = login_source.replace("namespace LobbyGuardian", "namespace Nocturne.Core")
+          login_source = login_source.replace("LobbyGuardianPlugin", "NocturnePlugin")
+          login_source = login_source.replace("GoogleMergeLogin", "NocturneGoogleMergeLogin")
+
+          login_path = Path("nocturne-src/src/Core/NocturneGoogleMergeLogin.cs")
+          if not login_path.is_file():
+              raise SystemExit("Google Merge baseline source is missing")
+          previous = login_path.read_text(encoding="utf-8-sig")
+          previous_usings = [line for line in previous.splitlines() if line.startswith("using ")]
+          next_usings = set(line for line in login_source.splitlines() if line.startswith("using "))
+          missing_usings = [line for line in previous_usings if line not in next_usings]
+          if missing_usings:
+              login_source = "\n".join(missing_usings) + "\n" + login_source
+
+          if not re.search(r"\bnamespace\s+Nocturne\.Core\b", login_source):
+              raise SystemExit("Adapted login source is not in Nocturne.Core")
+          if not re.search(r"\bstatic\s+void\s+Tick\s*\(", login_source):
+              raise SystemExit("v3.3 login Tick() method is missing")
+          if "LOBBYGUARDIAN_PENDING_LOGIN" not in login_source or "EmptyJniArgumentArray" in login_source:
+              raise SystemExit("v3.3 one-use handoff is missing or obsolete JNI code remains")
+          login_path.write_text(login_source, encoding="utf-8")
+
+          # v3.3 Android bridge is memory-only; no credential is written to disk or logs.
+          bridge_source = extract_payload("Set Android launcher one-use process credential (v3.3)")
+          if "setPendingUrl(String" not in bridge_source:
+              raise SystemExit("v3.3 Android bridge lacks setPendingUrl(String)")
+          bridge_path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java")
+          bridge_path.parent.mkdir(parents=True, exist_ok=True)
+          bridge_path.write_text(bridge_source, encoding="utf-8")
+
+          # Create a separate top-level Unity Update runner for the one-use sign-in callback.
+          source_root = Path("nocturne-src/src")
+          runner_path = source_root / "Core/NocturneGoogleMergeLoginRunner.cs"
+          runner_pattern = re.compile(r"(?m)^\s*(?:(?:public|internal|private|protected|abstract|sealed|static|partial)\s+)*class\s+NocturneGoogleMergeLoginRunner\b")
+          duplicates = []
+          for path in source_root.rglob("*.cs"):
+              if path.resolve() != runner_path.resolve() and runner_pattern.search(path.read_text(encoding="utf-8-sig")):
+                  duplicates.append(str(path))
+          if duplicates:
+              raise SystemExit("Duplicate Google Merge runner declaration: " + ", ".join(duplicates))
+          runner_path.write_text(
+              "using UnityEngine;\n"
+              "namespace Nocturne.Core\n{\n"
+              "    internal sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour\n    {\n"
+              "        private void Update()\n        {\n"
+              "            NocturneGoogleMergeLogin.Tick();\n"
+              "        }\n    }\n}\n",
+              encoding="utf-8"
+          )
+
+          # Ensure the runner is attached to the same Unity/BepInEx plugin instance.
+          plugin_path = source_root / "Core/NocturnePlugin.cs"
+          plugin = plugin_path.read_text(encoding="utf-8-sig")
+          plain = "AddTracked<NocturneGoogleMergeLoginRunner>();"
+          qualified = "AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();"
+          if plain in plugin and qualified not in plugin:
+              plugin = plugin.replace(plain, qualified, 1)
+          elif qualified not in plugin:
+              anchor = "        AddTracked<NocturneAndroidBridge>();"
+              if plugin.count(anchor) != 1:
+                  raise SystemExit("Cannot register login runner: expected one Android bridge registration")
+              plugin = plugin.replace(anchor, anchor + "\n        " + qualified, 1)
+          if plugin.count(qualified) != 1:
+              raise SystemExit("Google Merge runner registration is not unique")
+          plugin_path.write_text(plugin, encoding="utf-8")
+
+          # Install the visible launcher controls in the actual selector layout.
+          selector_path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java")
+          selector = selector_path.read_text(encoding="utf-8")
+          # The restored baseline injects an older decor-overlay button. Remove it
+          # so the reliable in-layout panel below is the only launcher control.
+          legacy_comment = "// Google Merge sign-in handoff: never display or persist the URL."
+          if legacy_comment in selector:
+              legacy_pattern = re.compile(
+                  r"(?m)^[ \t]*// Google Merge sign-in handoff: never display or persist the URL\.[\s\S]*?^[ \t]*\}\);[ \t]*$"
+              )
+              selector, removed = legacy_pattern.subn("", selector, count=1)
+              if removed != 1:
+                  raise SystemExit("Could not safely remove the old decor-overlay sign-in button")
+          for import_line in (
+              "import android.content.ClipData;\n",
+              "import android.content.ClipboardManager;\n",
+              "import android.widget.Button;\n",
+              "import android.widget.EditText;\n",
+              "import android.widget.LinearLayout;\n",
+          ):
+              if import_line.strip() not in selector:
+                  selector = selector.replace("import android.content.Intent;\n", "import android.content.Intent;\n" + import_line, 1) if import_line.startswith("import android.content") else selector.replace("import android.widget.ArrayAdapter;\n", "import android.widget.ArrayAdapter;\n" + import_line, 1)
+
+          call_anchor = "        Utilities.applyWindowInsets(root, basePadding);"
+          if "installInnerslothSignInPasteControl((ViewGroup) root);" not in selector:
+              if selector.count(call_anchor) != 1:
+                  raise SystemExit("SelectorActivity root insertion anchor changed")
+              selector = selector.replace(call_anchor, call_anchor + "\n        installInnerslothSignInPasteControl((ViewGroup) root);", 1)
+
+          helper_anchor = "    private void populateList() {"
+          helper = r'''    private void installInnerslothSignInPasteControl(ViewGroup root) {
+              if (root == null) return;
+              LinearLayout panel = new LinearLayout(this);
+              panel.setOrientation(LinearLayout.VERTICAL);
+              int padding = Math.round(10f * getResources().getDisplayMetrics().density);
+              panel.setPadding(padding, padding, padding, padding);
+
+              TextView label = new TextView(this);
+              label.setText("INNERSLOTH SIGN-IN");
+              label.setTextSize(13f);
+              label.setTypeface(label.getTypeface(), android.graphics.Typeface.BOLD);
+              panel.addView(label, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+              EditText linkInput = new EditText(this);
+              linkInput.setHint("Paste Innersloth sign-in link");
+              linkInput.setSingleLine(false);
+              linkInput.setMinLines(1);
+              linkInput.setMaxLines(2);
+              linkInput.setTextSize(13f);
+              panel.addView(linkInput, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+              Button pasteButton = new Button(this);
+              pasteButton.setText("Paste & Use Link");
+              pasteButton.setAllCaps(false);
+              pasteButton.setOnClickListener(view -> {
+                  String value = linkInput.getText() == null ? "" : linkInput.getText().toString().trim();
+                  try {
+                      ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                      if (clipboard != null && clipboard.hasPrimaryClip()) {
+                          ClipData clip = clipboard.getPrimaryClip();
+                          if (clip != null && clip.getItemCount() > 0) {
+                              CharSequence copied = clip.getItemAt(0).coerceToText(this);
+                              if (copied != null && isInnerslothSignInLink(copied.toString().trim())) {
+                                  value = copied.toString().trim();
+                              }
+                          }
+                      }
+                  } catch (RuntimeException clipboardError) {
+                      Log.w(TAG, "Clipboard unavailable; using the sign-in link entered in the field.");
+                  }
+
+                  if (!isInnerslothSignInLink(value)) {
+                      Toast.makeText(this, "Paste the full HTTPS Innersloth sign-in link (accounts.innersloth.com).", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+
+                  LobbyGuardianAuthBridge.setPendingUrl(value);
+                  linkInput.setText("");
+                  Toast.makeText(this, "Sign-in link queued. Launch Among Us from the game list.", Toast.LENGTH_LONG).show();
+              });
+              panel.addView(pasteButton, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+              int index = Math.min(2, root.getChildCount());
+              root.addView(panel, index, new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+          }
+
+          private boolean isInnerslothSignInLink(String value) {
+              if (value == null || value.isEmpty()) return false;
+              try {
+                  Uri uri = Uri.parse(value);
+                  return "https".equalsIgnoreCase(uri.getScheme())
+                          && "accounts.innersloth.com".equalsIgnoreCase(uri.getHost())
+                          && uri.getQueryParameter("token") != null
+                          && !uri.getQueryParameter("token").isEmpty();
+              } catch (RuntimeException invalidUri) {
+                  return false;
+              }
+          }
+
+          '''
+          if helper_anchor not in selector:
+              if "installInnerslothSignInPasteControl(ViewGroup root)" not in selector:
+                  raise SystemExit("SelectorActivity helper insertion anchor changed")
+          else:
+              selector = selector.replace(helper_anchor, helper + helper_anchor, 1)
+          selector_path.write_text(selector, encoding="utf-8")
+
+          print("PASS: v3.3 Google Merge parser and top-level Unity runner installed.")
+          print("PASS: runner registered with NocturnePlugin.")
+          print("PASS: Android one-use in-memory bridge installed.")
+          print("PASS: visible Paste & Use Link control inserted into SelectorActivity root.")
+          print("PASS: clipboard/input accepts only HTTPS accounts.innersloth.com links with a token query.")
+          PY
+
       - name: Install LobbyGuardian LG28 Google Merge login and one-use Android handoff
         shell: bash
         run: |
@@ -520,8 +734,6 @@ jobs:
 
           if "class GoogleMergeLogin" not in login:
               raise SystemExit("Unexpected LG28 GoogleMergeLogin.cs")
-          if "LOBBYGUARDIAN_PENDING_LOGIN" not in login:
-              raise SystemExit("LG28 pending-login marker missing")
           if "EmptyJniArgumentArray" in login:
               raise SystemExit("Obsolete JNI bridge remains")
           if "class LobbyGuardianAuthBridge" not in bridge:
@@ -574,7 +786,8 @@ jobs:
               "namespace Nocturne.Core\n{\n"
               "    internal sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour\n"
               "    {\n"
-              "        private void Update()\n        {\n"
+              "        private void Update()\n"
+              "        {\n"
               "            NocturneGoogleMergeLogin." + entry + "();\n"
               "        }\n"
               "    }\n}\n",
@@ -585,14 +798,17 @@ jobs:
           plugin = plugin_path.read_text(encoding="utf-8-sig")
 
           reg = "AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();"
+          plain_reg = "AddTracked<NocturneGoogleMergeLoginRunner>();"
 
-          if reg not in plugin:
+          if plain_reg in plugin and reg not in plugin:
+              plugin = plugin.replace(plain_reg, reg, 1)
+          elif reg not in plugin:
               anchor = "        AddTracked<NocturneAndroidBridge>();"
               if plugin.count(anchor) != 1:
                   raise SystemExit("Android bridge registration anchor missing or ambiguous")
               plugin = plugin.replace(anchor, anchor + "\n        " + reg, 1)
 
-          if plugin.count(reg) != 1:
+          if plugin.count(reg) != 1 or plugin.count(plain_reg) != 0:
               raise SystemExit("Login runner registration is not unique")
 
           plugin_path.write_text(plugin, encoding="utf-8")
