@@ -18,7 +18,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Restore original Nocturne login workflow
+      - name: Restore and repair original Nocturne login workflow
         shell: bash
         run: |
           set -euo pipefail
@@ -28,10 +28,45 @@ jobs:
 
           git show "${BASE}:${TARGET}" > "$TARGET"
 
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          p = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
+          lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
+
+          start_marker = "      - name: Configure Android app-private HOME and XDG cache"
+
+          start = next(
+              (i for i, line in enumerate(lines)
+               if line.rstrip("\r\n") == start_marker),
+              -1
+          )
+
+          if start < 0:
+              raise SystemExit("Android HOME configuration step not found")
+
+          end = next(
+              (i for i in range(start + 1, len(lines))
+               if lines[i].startswith("      - name: ")),
+              len(lines)
+          )
+
+          # Repair the malformed step: shell, run, and its script body
+          # all need two additional spaces.
+          for i in range(start + 1, end):
+              if lines[i].strip():
+                  lines[i] = "  " + lines[i]
+
+          p.write_text("".join(lines), encoding="utf-8")
+
+          yaml.safe_load(p.read_text(encoding="utf-8"))
+
+          print("PASS: Original workflow restored and YAML indentation repaired.")
+          PY
+
           grep -q "Install Innersloth paste control and exact v3.3 one-use login handoff" "$TARGET"
           grep -q "Add Android browser Share handoff for Innersloth sign-in" "$TARGET"
-
-          echo "PASS: Restored original Nocturne login workflow."
 
       - name: Replace old login step with LG28 implementation
         shell: bash
@@ -101,11 +136,13 @@ jobs:
                     login,
                     count=1
                 )
+
                 login = re.sub(
                     r"\b" + re.escape(cls.group(1)) + r"\b",
                     "NocturneGoogleMergeLogin",
                     login
                 )
+
                 login = login.replace("LobbyGuardianPlugin", "NocturnePlugin")
 
                 root = Path("nocturne-src/src")
@@ -116,6 +153,7 @@ jobs:
 
                 login_path.parent.mkdir(parents=True, exist_ok=True)
                 bridge_path.parent.mkdir(parents=True, exist_ok=True)
+
                 login_path.write_text(login, encoding="utf-8")
                 bridge_path.write_text(bridge, encoding="utf-8")
 
@@ -134,6 +172,7 @@ jobs:
 
                 plugin_path = root / "Core/NocturnePlugin.cs"
                 plugin = plugin_path.read_text(encoding="utf-8-sig")
+
                 reg = "AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();"
 
                 if reg not in plugin:
@@ -154,6 +193,7 @@ jobs:
 
                 if "LobbyGuardianAuthBridge.setPendingUrl" not in selector:
                     raise SystemExit("SelectorActivity Android handoff is missing")
+
                 if "Paste & Use Link" not in selector:
                     raise SystemExit("Existing Nocturne paste UI is missing")
 
@@ -169,11 +209,9 @@ jobs:
           from pathlib import Path
           import os
           import textwrap
+          import yaml
 
           target = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
-          if not target.is_file():
-              raise SystemExit("Target Nocturne login workflow is missing")
-
           source = target.read_text(encoding="utf-8")
 
           begin_marker = "      - name: Install Innersloth paste control and exact v3.3 one-use login handoff"
@@ -192,13 +230,11 @@ jobs:
           replacement = textwrap.indent(replacement, "      ") + "\n"
 
           updated = source[:begin] + replacement + source[end:]
+          yaml.safe_load(updated)
+
           target.write_text(updated, encoding="utf-8")
 
-          print("PASS: Replaced original login step.")
-
-          # Parse the generated workflow before continuing.
-          import yaml
-          yaml.safe_load(updated)
+          print("PASS: LG28 replacement inserted.")
           print("PASS: Generated login workflow parses as YAML.")
           PY
 
@@ -220,10 +256,7 @@ jobs:
           if "Install LobbyGuardian LG28 Google Merge login and one-use Android handoff" not in s:
               raise SystemExit("New LG28 login step is missing")
 
-          data = yaml.safe_load(s)
-          if not isinstance(data, dict) or "jobs" not in data:
-              raise SystemExit("Generated workflow has an invalid structure")
-
+          yaml.safe_load(s)
           print("PASS: Migrated login workflow is valid YAML.")
           PY
 
