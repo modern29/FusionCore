@@ -431,11 +431,16 @@ jobs:
                   {
                       var go = new UnityEngine.GameObject("LobbyExtraMeta");
                       go.transform.SetParent(row.transform, false);
-                      go.transform.localPosition = new UnityEngine.Vector3(-0.95f, 0f, -1f);
+                      go.transform.localPosition = new UnityEngine.Vector3(-1.35f, 0f, -0.1f);
                       go.transform.localScale = UnityEngine.Vector3.one;
+                      if (row.capacity != null) go.layer = row.capacity.gameObject.layer;
                       metaTmp = go.AddComponent<TMPro.TextMeshPro>();
-                      if (row.capacity != null && row.capacity.font != null)
-                          metaTmp.font = row.capacity.font;
+                      if (row.capacity != null)
+                      {
+                          if (row.capacity.font != null) metaTmp.font = row.capacity.font;
+                          metaTmp.sortingLayerID = row.capacity.sortingLayerID;
+                          metaTmp.sortingOrder = row.capacity.sortingOrder + 1;
+                      }
                       metaTmp.fontSize = 1.55f;
                       metaTmp.alignment = TMPro.TextAlignmentOptions.Left;
                       metaTmp.enableWordWrapping = false;
@@ -470,7 +475,7 @@ jobs:
               raise SystemExit("ExtendedLobbyBrowserStartPatch anchor not found")
           lobby = lobby.replace(
               ensure_anchor,
-              "LobbyBrowser.ActiveBrowser = __instance;\n        LobbyBrowser.NextAutoRefresh = UnityEngine.Time.unscaledTime + 2.5f;\n        " + ensure_anchor,
+              "LobbyBrowser.ActiveBrowser = __instance;\n        LobbyBrowser.NextAutoRefresh = UnityEngine.Time.unscaledTime + 2.5f;",
               1,
           )
           lobby_path.write_text(lobby, encoding="utf-8")
