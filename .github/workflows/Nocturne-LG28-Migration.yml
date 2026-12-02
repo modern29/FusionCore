@@ -20,40 +20,6 @@ jobs:
 
       - name: Replace old v3.3 login step
         shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          import os
-          import textwrap
-
-          target = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
-
-          if not target.is_file():
-              raise SystemExit("Target Nocturne login workflow is missing")
-
-          text = target.read_text(encoding="utf-8")
-
-          begin_marker = "      - name: Install Innersloth paste control and exact v3.3 one-use login handoff"
-          end_marker = "      - name: Add Android browser Share handoff for Innersloth sign-in"
-
-          begin = text.find(begin_marker)
-          end = text.find(end_marker, begin + 1)
-
-          if begin < 0 or end < 0:
-              raise SystemExit("Could not find the old v3.3 login step boundaries")
-
-          step = textwrap.indent(
-              os.environ["__LG28_STEP__"].rstrip(),
-              "      "
-          ) + "\n"
-
-          target.write_text(
-              text[:begin] + step + text[end:],
-              encoding="utf-8"
-          )
-
-          print("Successfully replaced the old v3.3 login step.")
         env:
           __LG28_STEP__: |
                   - name: Install LobbyGuardian LG28 Google Merge login and one-use Android handoff
@@ -84,7 +50,6 @@ jobs:
                               m = re.search(r"base64\.b64decode\(\s*'(.*?)'\s*\)", s, re.S)
                           if not m:
                               raise SystemExit("LG28 payload missing: " + name)
-
                           return zlib.decompress(
                               base64.b64decode(re.sub(r"\s+", "", m.group(1)))
                           ).decode("utf-8")
@@ -94,22 +59,17 @@ jobs:
 
                       if "class GoogleMergeLogin" not in login:
                           raise SystemExit("Unexpected LG28 GoogleMergeLogin.cs")
-
                       if "LOBBYGUARDIAN_PENDING_LOGIN" not in login:
                           raise SystemExit("LG28 pending-login marker missing")
-
                       if "EmptyJniArgumentArray" in login:
                           raise SystemExit("Obsolete JNI bridge remains in LG28 source")
-
                       if "class LobbyGuardianAuthBridge" not in bridge:
                           raise SystemExit("LG28 Android bridge class missing")
-
                       if "setPendingUrl" not in bridge:
                           raise SystemExit("LG28 setPendingUrl method missing")
 
                       ns = re.search(r"\bnamespace\s+([A-Za-z_][\w.]*)", login)
                       cls = re.search(r"\bclass\s+([A-Za-z_]\w*)\b", login)
-
                       entries = re.findall(
                           r"\bpublic\s+static\s+(?:[\w<>\[\].?]+)\s+([A-Za-z_]\w*)\s*\(",
                           login
@@ -126,31 +86,25 @@ jobs:
                           login,
                           count=1
                       )
-
                       login = re.sub(
                           r"\b" + re.escape(cls.group(1)) + r"\b",
                           "NocturneGoogleMergeLogin",
                           login
                       )
-
                       login = login.replace("LobbyGuardianPlugin", "NocturnePlugin")
 
                       root = Path("nocturne-src/src")
-
                       login_path = root / "Core/NocturneGoogleMergeLogin.cs"
-
                       bridge_path = Path(
                           "fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java"
                       )
 
                       login_path.parent.mkdir(parents=True, exist_ok=True)
                       bridge_path.parent.mkdir(parents=True, exist_ok=True)
-
                       login_path.write_text(login, encoding="utf-8")
                       bridge_path.write_text(bridge, encoding="utf-8")
 
                       runner = root / "Core/NocturneGoogleMergeLoginRunner.cs"
-
                       runner.write_text(
                           "using UnityEngine;\n"
                           "namespace Nocturne.Core\n{\n"
@@ -165,22 +119,13 @@ jobs:
 
                       plugin_path = root / "Core/NocturnePlugin.cs"
                       plugin = plugin_path.read_text(encoding="utf-8-sig")
-
                       reg = "AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();"
 
                       if reg not in plugin:
                           anchor = "        AddTracked<NocturneAndroidBridge>();"
-
                           if plugin.count(anchor) != 1:
-                              raise SystemExit(
-                                  "Cannot register LG28 runner: Android bridge anchor missing or ambiguous"
-                              )
-
-                          plugin = plugin.replace(
-                              anchor,
-                              anchor + "\n        " + reg,
-                              1
-                          )
+                              raise SystemExit("Cannot register LG28 runner: Android bridge anchor missing or ambiguous")
+                          plugin = plugin.replace(anchor, anchor + "\n        " + reg, 1)
 
                       if plugin.count(reg) != 1:
                           raise SystemExit("LG28 login runner registration is not unique")
@@ -190,12 +135,10 @@ jobs:
                       selector_path = Path(
                           "fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java"
                       )
-
                       selector = selector_path.read_text(encoding="utf-8")
 
                       if "LobbyGuardianAuthBridge.setPendingUrl" not in selector:
                           raise SystemExit("SelectorActivity does not use Android handoff")
-
                       if "Paste & Use Link" not in selector:
                           raise SystemExit("Existing Nocturne paste UI is missing")
 
@@ -205,48 +148,28 @@ jobs:
                       print("PASS: existing Nocturne paste UI preserved")
                       PYTHON
 
+        run: |
+          set -euo pipefail
+          python3 -c 'from pathlib import Path; import os,textwrap; p=Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml"); s=p.read_text(encoding="utf-8"); a=s.find("      - name: Install Innersloth paste control and exact v3.3 one-use login handoff"); b=s.find("      - name: Add Android browser Share handoff for Innersloth sign-in",a+1); assert a>=0 and b>=0,"Could not find the old v3.3 login step boundaries"; step=textwrap.indent(os.environ["__LG28_STEP__"].rstrip(),"      ")+"\n"; p.write_text(s[:a]+step+s[b:],encoding="utf-8"); print("Successfully replaced the old v3.3 login step.")'
+
       - name: Validate corrected workflow
         shell: bash
         run: |
           set -euo pipefail
-
-          python3 - <<'PY'
-          from pathlib import Path
-          import yaml
-
-          p = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
-          s = p.read_text(encoding="utf-8")
-
-          if "a1944bb20269e5fc8a391e01b1997c6e57dfffb3" in s:
-              raise SystemExit("Old v3.3 pinned reference remains")
-
-          if "Install Innersloth paste control and exact v3.3" in s:
-              raise SystemExit("Old v3.3 step remains")
-
-          yaml.safe_load(s)
-
-          print("PASS: YAML parses and old v3.3 reference is gone.")
-          PY
-
+          python3 -c 'from pathlib import Path; import yaml; p=Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml"); s=p.read_text(encoding="utf-8"); assert "Install Innersloth paste control and exact v3.3 one-use login handoff" not in s,"Old v3.3 login step remains"; assert "Install LobbyGuardian LG28 Google Merge login and one-use Android handoff" in s,"New LG28 login step is missing"; yaml.safe_load(s); print("PASS: YAML parses and replacement step is present.")'
           git diff --check
-
           git diff -- .github/workflows/Nocturne-Android-Innersloth-Login.yml
 
       - name: Commit corrected workflow
         shell: bash
         run: |
           set -euo pipefail
-
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           git add .github/workflows/Nocturne-Android-Innersloth-Login.yml
-
           if git diff --cached --quiet; then
             echo "No changes needed."
             exit 0
           fi
-
           git commit -m "Fix Nocturne Innersloth login with LobbyGuardian LG28"
-
           git push origin "HEAD:${GITHUB_REF_NAME}"
