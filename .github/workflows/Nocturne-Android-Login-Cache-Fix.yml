@@ -1,3 +1,4 @@
+
 name: Nocturne Android Login Cache Fix
 
 on:
@@ -9,103 +10,97 @@ permissions:
 jobs:
   patch:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout FusionCore
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.GH_PAT }}
 
-      - name: Fix Android HOME and cache directories
+      - name: Insert Android HOME and cache fix
         shell: bash
         run: |
           set -euo pipefail
 
-          FILE=".github/workflows/Nocturne-Android-Innersloth-Login.yml"
-          test -f "$FILE"
-
-          python3 - <<'PY'
+          python3 - <<'PATCHER'
           from pathlib import Path
 
           path = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
           source = path.read_text()
 
-          marker = "      - name: Configure Android app-private HOME and XDG cache"
-          if marker in source:
-              print("Cache fix is already installed.")
+          marker = "      - name: Extract supplied Android interop assemblies"
+
+          if "Configure Android app-private HOME and XDG cache" in source:
+              print("The Android HOME/cache fix is already installed.")
               raise SystemExit(0)
 
-          anchor = '''          echo "Restored known-good BootstrapActivity.java."
-      '''
+          if marker not in source:
+              raise SystemExit("Could not find the expected insertion point.")
 
-          addition = '''          echo "Restored known-good BootstrapActivity.java."
+          step = '''      - name: Configure Android app-private HOME and XDG cache
+                shell: bash
+                run: |
+                  set -euo pipefail
+                  FILE="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
 
-      - name: Configure Android app-private HOME and XDG cache
-        shell: bash
-        run: |
-          set -euo pipefail
-          FILE="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+                  python3 - <<'PYCODE'
+                  from pathlib import Path
 
-          python3 - <<'PY'
-          from pathlib import Path
+                  path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
+                  source = path.read_text()
 
-          path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
-          source = path.read_text()
+                  anchor = '        Os.setenv("TEMP", path, true);'
+                  if source.count(anchor) != 1:
+                      raise SystemExit("Could not find the expected TEMP environment setup.")
 
-          anchor = '        Os.setenv("TEMP", path, true);'
-          if source.count(anchor) != 1:
-              raise SystemExit("Could not find the expected TEMP environment setup.")
+                  addition = anchor + """
 
-          addition = anchor + """
+                          // Keep MonoMod and Harmony cache files inside app-private storage.
+                          File home = new File(getFilesDir(), "nocturne-home");
+                          File cache = new File(home, ".cache");
+                          File config = new File(home, ".config");
 
-                  // Give MonoMod and Harmony an app-private HOME and XDG cache.
-                  File home = new File(getFilesDir(), "nocturne-home");
-                  File cache = new File(home, ".cache");
-                  File config = new File(home, ".config");
+                          if (!home.isDirectory() && !home.mkdirs())
+                              throw new IOException("Cannot create app HOME: " + home);
+                          if (!cache.isDirectory() && !cache.mkdirs())
+                              throw new IOException("Cannot create app cache: " + cache);
+                          if (!config.isDirectory() && !config.mkdirs())
+                              throw new IOException("Cannot create app config: " + config);
 
-                  if (!home.isDirectory() && !home.mkdirs())
-                      throw new IOException("Cannot create app-private HOME: " + home);
-                  if (!cache.isDirectory() && !cache.mkdirs())
-                      throw new IOException("Cannot create app-private cache: " + cache);
-                  if (!config.isDirectory() && !config.mkdirs())
-                      throw new IOException("Cannot create app-private config: " + config);
+                          Os.setenv("HOME", home.getAbsolutePath(), true);
+                          Os.setenv("XDG_CACHE_HOME", cache.getAbsolutePath(), true);
+                          Os.setenv("XDG_CONFIG_HOME", config.getAbsolutePath(), true);
+                          Log.i("FusionCore", "Configured app-private HOME: " + home);
+                  """
 
-                  Os.setenv("HOME", home.getAbsolutePath(), true);
-                  Os.setenv("XDG_CACHE_HOME", cache.getAbsolutePath(), true);
-                  Os.setenv("XDG_CONFIG_HOME", config.getAbsolutePath(), true);
-                  Log.i("FusionCore", "Configured app-private HOME and XDG cache: " + home);
-          """
-
-          path.write_text(source.replace(anchor, addition, 1))
-          print("Installed app-private HOME and cache configuration.")
-          PY
+                  path.write_text(source.replace(anchor, addition, 1))
+                  print("Android HOME and cache configuration installed.")
+                  PYCODE
           '''
 
-          if anchor not in source:
-              raise SystemExit("Could not find the BootstrapActivity restore step.")
+          path.write_text(source.replace(marker, step + marker, 1))
+          print("Inserted Android HOME/cache build step.")
+          PATCHER
 
-          path.write_text(source.replace(anchor, addition, 1))
-          print("Inserted Android cache fix.")
-          PY
-
-      - name: Commit workflow fix
+      - name: Commit workflow change
         shell: bash
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .github/workflows/Nocturne-Android-Innersloth-Login.yml
+
           if git diff --cached --quiet; then
-            echo "No changes to commit."
+            echo "No workflow changes to commit."
           else
-            git commit -m "Fix Nocturne Android HOME and cache directories"
-            git push
+            git commit -m "Fix Android app-private HOME and cache"
+            git push origin HEAD:main
           fi
 
-      - name: Start Nocturne APK build
+      - name: Start Android APK build
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
           gh workflow run Nocturne-Android-Innersloth-Login.yml \
+            --repo modern29/FusionCore \
             --ref main \
             -f game_libs_version=6.0.0-be.788
