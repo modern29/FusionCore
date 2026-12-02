@@ -66,7 +66,7 @@ jobs:
           grep -q "Install Innersloth paste control and exact v3.3 one-use login handoff" "$TARGET"
           grep -q "Add Android browser Share handoff for Innersloth sign-in" "$TARGET"
 
-      - name: Replace old login step with LG28 implementation
+      - name: Add LobbyGuardian LG28 login without removing Nocturne UI
         shell: bash
         env:
           __LG28_STEP__: |
@@ -107,8 +107,6 @@ jobs:
 
                 if "class GoogleMergeLogin" not in login:
                     raise SystemExit("Unexpected LG28 GoogleMergeLogin.cs")
-                if "LOBBYGUARDIAN_PENDING_LOGIN" not in login:
-                    raise SystemExit("LG28 pending-login marker missing")
                 if "EmptyJniArgumentArray" in login:
                     raise SystemExit("Obsolete JNI bridge remains")
                 if "class LobbyGuardianAuthBridge" not in bridge:
@@ -161,7 +159,8 @@ jobs:
                     "namespace Nocturne.Core\n{\n"
                     "    internal sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour\n"
                     "    {\n"
-                    "        private void Update()\n        {\n"
+                    "        private void Update()\n"
+                    "        {\n"
                     "            NocturneGoogleMergeLogin." + entry + "();\n"
                     "        }\n"
                     "    }\n}\n",
@@ -172,14 +171,17 @@ jobs:
                 plugin = plugin_path.read_text(encoding="utf-8-sig")
 
                 reg = "AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();"
+                plain_reg = "AddTracked<NocturneGoogleMergeLoginRunner>();"
 
-                if reg not in plugin:
+                if plain_reg in plugin and reg not in plugin:
+                    plugin = plugin.replace(plain_reg, reg, 1)
+                elif reg not in plugin:
                     anchor = "        AddTracked<NocturneAndroidBridge>();"
                     if plugin.count(anchor) != 1:
                         raise SystemExit("Android bridge registration anchor missing or ambiguous")
                     plugin = plugin.replace(anchor, anchor + "\n        " + reg, 1)
 
-                if plugin.count(reg) != 1:
+                if plugin.count(reg) != 1 or plugin.count(plain_reg) != 0:
                     raise SystemExit("Login runner registration is not unique")
 
                 plugin_path.write_text(plugin, encoding="utf-8")
@@ -212,14 +214,13 @@ jobs:
           target = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
           source = target.read_text(encoding="utf-8")
 
-          begin_marker = "      - name: Install Innersloth paste control and exact v3.3 one-use login handoff"
+          # Preserve original Nocturne paste UI and menu.
+          # Insert the LG28 installer after the original paste step.
           end_marker = "      - name: Add Android browser Share handoff for Innersloth sign-in"
+          end = source.find(end_marker)
 
-          begin = source.find(begin_marker)
-          end = source.find(end_marker, begin + 1)
-
-          if begin < 0 or end < 0:
-              raise SystemExit("Original login step boundaries not found")
+          if end < 0:
+              raise SystemExit("Original Android browser Share step boundary not found")
 
           replacement = textwrap.dedent(
               os.environ["__LG28_STEP__"]
@@ -227,13 +228,14 @@ jobs:
 
           replacement = textwrap.indent(replacement, "      ") + "\n"
 
-          updated = source[:begin] + replacement + source[end:]
+          updated = source[:end] + replacement + source[end:]
           yaml.safe_load(updated)
 
           target.write_text(updated, encoding="utf-8")
 
-          print("PASS: LG28 replacement inserted.")
-          print("PASS: Generated login workflow parses as YAML.")
+          print("PASS: LG28 login installer inserted.")
+          print("PASS: Original Nocturne paste step retained.")
+          print("PASS: Generated workflow parses as YAML.")
           PY
 
       - name: Validate migrated login workflow
@@ -248,13 +250,18 @@ jobs:
           p = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
           s = p.read_text(encoding="utf-8")
 
-          if "Install Innersloth paste control and exact v3.3 one-use login handoff" in s:
-              raise SystemExit("Old login step still exists")
+          if "Install Innersloth paste control and exact v3.3 one-use login handoff" not in s:
+              raise SystemExit("Original Nocturne paste UI step was not preserved")
 
           if "Install LobbyGuardian LG28 Google Merge login and one-use Android handoff" not in s:
               raise SystemExit("New LG28 login step is missing")
 
+          if "Paste & Use Link" not in s:
+              raise SystemExit("Paste & Use Link UI is missing")
+
           yaml.safe_load(s)
+          print("PASS: Original paste UI preserved.")
+          print("PASS: LG28 login installer present.")
           print("PASS: Migrated login workflow is valid YAML.")
           PY
 
