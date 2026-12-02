@@ -1,4 +1,4 @@
-name: Nocturne Android APK (Innersloth Login)
+name: Nocturne Android APK (Innersloth Login) fix
 
 on:
   workflow_dispatch:
