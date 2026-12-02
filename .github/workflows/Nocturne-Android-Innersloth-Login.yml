@@ -35,6 +35,48 @@ jobs:
           grep -q 'configureRuntimeTempDirectory' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           echo "Restored known-good BootstrapActivity.java."
+      - name: Set Android app-private HOME and XDG cache directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+
+          java = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
+          code = java.read_text(encoding="utf-8")
+          pattern = re.compile(r"^([ \t]*)Os\.setenv\(\"TEMP\",[ \t]*path,[ \t]*true\);[ \t]*$", re.MULTILINE)
+          matches = list(pattern.finditer(code))
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one Os.setenv TEMP setup in BootstrapActivity.java.")
+
+          match = matches[0]
+          indent = match.group(1)
+          java_lines = [
+              "// Keep MonoMod/Harmony cache files inside app-private storage.",
+              'java.io.File homeDir = new java.io.File(getFilesDir(), "nocturne-home");',
+              'java.io.File cacheHome = new java.io.File(homeDir, ".cache");',
+              'java.io.File configHome = new java.io.File(homeDir, ".config");',
+              "if (!cacheHome.isDirectory() && !cacheHome.mkdirs()) {",
+              '    throw new java.io.IOException("Could not create app-private cache directory: " + cacheHome);',
+              "}",
+              "if (!configHome.isDirectory() && !configHome.mkdirs()) {",
+              '    throw new java.io.IOException("Could not create app-private config directory: " + configHome);',
+              "}",
+              'android.system.Os.setenv("HOME", homeDir.getAbsolutePath(), true);',
+              'android.system.Os.setenv("XDG_CACHE_HOME", cacheHome.getAbsolutePath(), true);',
+              'android.system.Os.setenv("XDG_CONFIG_HOME", configHome.getAbsolutePath(), true);',
+          ]
+          addition = "\n".join(indent + line for line in java_lines)
+          code = code[:match.end()] + "\n" + addition + code[match.end():]
+          java.write_text(code, encoding="utf-8")
+          print("Added app-private HOME, .cache, and .config environment paths.")
+          PYCODE
+          grep -q 'Os.setenv("HOME"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          grep -q 'Os.setenv("XDG_CACHE_HOME"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          grep -q 'Os.setenv("XDG_CONFIG_HOME"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          echo 'Verified Android HOME/XDG cache setup.'
+
 
       - name: Configure Android app-private HOME and XDG cache
       shell: bash
