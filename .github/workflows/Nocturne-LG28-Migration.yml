@@ -17,6 +17,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          token: ${{ secrets.WORKFLOWS_TOKEN }}
 
       - name: Restore and repair original Nocturne login workflow
         shell: bash
@@ -52,14 +53,11 @@ jobs:
               len(lines)
           )
 
-          # Repair the malformed step: shell, run, and its script body
-          # all need two additional spaces.
           for i in range(start + 1, end):
               if lines[i].strip():
                   lines[i] = "  " + lines[i]
 
           p.write_text("".join(lines), encoding="utf-8")
-
           yaml.safe_load(p.read_text(encoding="utf-8"))
 
           print("PASS: Original workflow restored and YAML indentation repaired.")
