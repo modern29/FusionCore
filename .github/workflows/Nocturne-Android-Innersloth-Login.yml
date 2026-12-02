@@ -36,6 +36,45 @@ jobs:
           grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           echo "Restored known-good BootstrapActivity.java."
 
+      - name: Configure Android app-private HOME and XDG cache
+      shell: bash
+      run: |
+        set -euo pipefail
+        FILE="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+
+        python3 - <<'PYCODE'
+        from pathlib import Path
+
+        path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
+        source = path.read_text()
+
+        anchor = '        Os.setenv("TEMP", path, true);'
+        if source.count(anchor) != 1:
+            raise SystemExit("Could not find the expected TEMP environment setup.")
+
+        addition = anchor + """
+
+                // Keep MonoMod and Harmony cache files inside app-private storage.
+                File home = new File(getFilesDir(), "nocturne-home");
+                File cache = new File(home, ".cache");
+                File config = new File(home, ".config");
+
+                if (!home.isDirectory() && !home.mkdirs())
+                    throw new IOException("Cannot create app HOME: " + home);
+                if (!cache.isDirectory() && !cache.mkdirs())
+                    throw new IOException("Cannot create app cache: " + cache);
+                if (!config.isDirectory() && !config.mkdirs())
+                    throw new IOException("Cannot create app config: " + config);
+
+                Os.setenv("HOME", home.getAbsolutePath(), true);
+                Os.setenv("XDG_CACHE_HOME", cache.getAbsolutePath(), true);
+                Os.setenv("XDG_CONFIG_HOME", config.getAbsolutePath(), true);
+                Log.i("FusionCore", "Configured app-private HOME: " + home);
+        """
+
+        path.write_text(source.replace(anchor, addition, 1))
+        print("Android HOME and cache configuration installed.")
+        PYCODE
       - name: Extract supplied Android interop assemblies
         shell: bash
         run: |
