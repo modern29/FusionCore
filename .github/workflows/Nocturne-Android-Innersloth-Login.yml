@@ -78,46 +78,6 @@ jobs:
           grep -q 'Os.setenv("XDG_CONFIG_HOME"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           echo 'Verified Android HOME/XDG cache setup.'
 
-      - name: Configure Android app-private HOME and XDG cache
-        shell: bash
-        run: |
-          set -euo pipefail
-          FILE="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
-
-          python3 - <<'PYCODE'
-          from pathlib import Path
-
-          path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
-          source = path.read_text()
-
-          anchor = '            Os.setenv("TEMP", path, true);'
-          if source.count(anchor) != 1:
-              raise SystemExit("Could not find the expected TEMP environment setup.")
-
-          addition = anchor + """
-
-                      // Keep MonoMod and Harmony cache files inside app-private storage.
-                      File home = new File(getFilesDir(), "nocturne-home");
-                      File cache = new File(home, ".cache");
-                      File config = new File(home, ".config");
-
-                      if (!home.isDirectory() && !home.mkdirs())
-                          throw new IOException("Cannot create app HOME: " + home);
-                      if (!cache.isDirectory() && !cache.mkdirs())
-                          throw new IOException("Cannot create app cache: " + cache);
-                      if (!config.isDirectory() && !config.mkdirs())
-                          throw new IOException("Cannot create app config: " + config);
-
-                      Os.setenv("HOME", home.getAbsolutePath(), true);
-                      Os.setenv("XDG_CACHE_HOME", cache.getAbsolutePath(), true);
-                      Os.setenv("XDG_CONFIG_HOME", config.getAbsolutePath(), true);
-                      Log.i("FusionCore", "Configured app-private HOME: " + home);
-          """
-
-          path.write_text(source.replace(anchor, addition, 1))
-          print("Android HOME and cache configuration installed.")
-          PYCODE
-
       - name: Extract supplied Android interop assemblies
         shell: bash
         run: |
@@ -561,7 +521,14 @@ jobs:
               "    {\n"
               "        private void Update()\n"
               "        {\n"
-              "            NocturneGoogleMergeLogin.Tick();\n"
+              "            try\n"
+              "            {\n"
+              "                NocturneGoogleMergeLogin.Tick();\n"
+              "            }\n"
+              "            catch (System.Exception error)\n"
+              "            {\n"
+              "                NocturnePlugin.Logger?.LogWarning(\"GoogleMergeLogin.Tick error: \" + error);\n"
+              "            }\n"
               "        }\n"
               "    }\n"
               "}\n",
@@ -702,165 +669,6 @@ jobs:
           print("PASS: clipboard/input accepts only HTTPS accounts.innersloth.com links with a token query.")
           PY
 
-      - name: Install LobbyGuardian LG28 Google Merge login and one-use Android handoff
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          import base64
-          import re
-          import urllib.request
-          import zlib
-
-          url = "https://raw.githubusercontent.com/modern29/FusionCore/main/.github/workflows/LG28.yml"
-          raw = urllib.request.urlopen(url, timeout=60).read().decode("utf-8")
-
-          def section(name):
-              m = re.search(rf"^[ \t]*- name: {re.escape(name)}[ \t]*$", raw, re.M)
-              if not m:
-                  raise SystemExit("LG28 step missing: " + name)
-              start = m.start()
-              nxt = re.search(r"^\s{4,6}- name:", raw[m.end():], re.M)
-              end = m.end() + nxt.start() if nxt else len(raw)
-              return raw[start:end]
-
-          def payload(name):
-              s = section(name)
-              m = re.search(r"base64\.b64decode\(\s*'''(.*?)'''\s*\)", s, re.S)
-              if not m:
-                  m = re.search(r"base64\.b64decode\(\s*'(.*?)'\s*\)", s, re.S)
-              if not m:
-                  raise SystemExit("LG28 payload missing: " + name)
-              return zlib.decompress(
-                  base64.b64decode(re.sub(r"\s+", "", m.group(1)))
-              ).decode("utf-8")
-
-          login = payload("Add v2.6 Google Merge game-login bridge")
-          bridge = payload("Add Android sign-in link in-memory handoff before launch")
-
-          if "class GoogleMergeLogin" not in login:
-              raise SystemExit("Unexpected LG28 GoogleMergeLogin.cs")
-          if "EmptyJniArgumentArray" in login:
-              raise SystemExit("Obsolete JNI bridge remains")
-          if "class LobbyGuardianAuthBridge" not in bridge:
-              raise SystemExit("LG28 Android bridge class missing")
-          if "setPendingUrl" not in bridge:
-              raise SystemExit("LG28 setPendingUrl method missing")
-
-          ns = re.search(r"\bnamespace\s+([A-Za-z_][\w.]*)", login)
-          cls = re.search(r"\bclass\s+([A-Za-z_]\w*)\b", login)
-          if not ns or not cls:
-              raise SystemExit("Could not identify LG28 C# namespace or class")
-
-          tick_match = re.search(
-              r"(?m)^(?P<indent>[ \t]*)(?:(?P<vis>public|internal|private)\s+)?static\s+(?:async\s+)?(?:void|[\w<>\[\].?]+)\s+Tick\s*\(",
-              login,
-          )
-          if tick_match:
-              entry = "Tick"
-              vis = tick_match.group("vis")
-              if vis not in ("public", "internal"):
-                  decl = tick_match.group(0)
-                  indent = tick_match.group("indent")
-                  if vis == "private":
-                      patched_decl = decl.replace("private static", "internal static", 1)
-                  else:
-                      patched_decl = indent + "internal " + decl[len(indent):].lstrip()
-                  login = login[:tick_match.start()] + patched_decl + login[tick_match.end():]
-          else:
-              entries = re.findall(
-                  r"\b(?:public|internal)\s+static\s+(?:async\s+)?(?:void|[\w<>\[\].?]+)\s+([A-Za-z_]\w*)\s*\(\s*\)",
-                  login,
-              )
-              if not entries:
-                  static_sigs = re.findall(r"(?m)^[ \t]*(?:public|internal|private)?\s*static\s+[^\n{;]+\(", login)
-                  raise SystemExit(f"Could not identify LG28 C# entrypoint. Found static signatures: {static_sigs}")
-              entry = entries[0]
-
-          login = re.sub(
-              r"\bnamespace\s+" + re.escape(ns.group(1)) + r"\b",
-              "namespace Nocturne.Core",
-              login,
-              count=1,
-          )
-
-          login = re.sub(
-              r"\b" + re.escape(cls.group(1)) + r"\b",
-              "NocturneGoogleMergeLogin",
-              login,
-          )
-
-          login = login.replace("LobbyGuardianPlugin", "NocturnePlugin")
-
-          root = Path("nocturne-src/src")
-          login_path = root / "Core/NocturneGoogleMergeLogin.cs"
-          bridge_path = Path(
-              "fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java"
-          )
-
-          login_path.parent.mkdir(parents=True, exist_ok=True)
-          bridge_path.parent.mkdir(parents=True, exist_ok=True)
-
-          login_path.write_text(login, encoding="utf-8")
-          bridge_path.write_text(bridge, encoding="utf-8")
-
-          runner = root / "Core/NocturneGoogleMergeLoginRunner.cs"
-          runner.write_text(
-              "using UnityEngine;\n"
-              "namespace Nocturne.Core\n{\n"
-              "    internal sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour\n"
-              "    {\n"
-              "        private void Update()\n"
-              "        {\n"
-              "            NocturneGoogleMergeLogin." + entry + "();\n"
-              "        }\n"
-              "    }\n}\n",
-              encoding="utf-8",
-          )
-
-          plugin_path = root / "Core/NocturnePlugin.cs"
-          plugin = plugin_path.read_text(encoding="utf-8-sig")
-
-          reg = "AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();"
-          plain_reg = "AddTracked<NocturneGoogleMergeLoginRunner>();"
-
-          if plain_reg in plugin and reg not in plugin:
-              plugin = plugin.replace(plain_reg, reg, 1)
-          elif reg not in plugin:
-              anchor_match = re.search(r"^([ \t]*)AddTracked<NocturneAndroidBridge>\(\);", plugin, re.M)
-              if not anchor_match:
-                  raise SystemExit("Android bridge registration anchor missing")
-              indent = anchor_match.group(1)
-              plugin = (
-                  plugin[:anchor_match.end()]
-                  + "\n"
-                  + indent
-                  + reg
-                  + plugin[anchor_match.end():]
-              )
-
-          if plugin.count(reg) != 1 or plugin.count(plain_reg) != 0:
-              raise SystemExit("Login runner registration is not unique")
-
-          plugin_path.write_text(plugin, encoding="utf-8")
-
-          selector_path = Path(
-              "fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java"
-          )
-          selector = selector_path.read_text(encoding="utf-8")
-
-          if "LobbyGuardianAuthBridge.setPendingUrl" not in selector:
-              raise SystemExit("SelectorActivity Android handoff is missing")
-
-          if "Paste & Use Link" not in selector:
-              raise SystemExit("Existing Nocturne paste UI is missing")
-
-          print("PASS: LG28 source installed")
-          print("Entrypoint identified: " + entry)
-          print("PASS: Android bridge installed")
-          PYTHON
-
       - name: Add Android browser Share handoff for Innersloth sign-in
         shell: bash
         run: |
@@ -982,7 +790,7 @@ jobs:
               "Launcher sends URL to bridge": "LobbyGuardianAuthBridge.setPendingUrl(value);" in selector and "setPendingUrl(String" in auth,
               "Android browser Share intent feeds the same one-use bridge": "Intent.ACTION_SEND" in selector and "handleSharedInnerslothSignInIntent(getIntent());" in selector and "onNewIntent(Intent intent)" in selector,
               "SelectorActivity is registered for text/plain shares": "android.intent.action.SEND" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8") and 'android:mimeType="text/plain"' in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8"),
-              "LG28 login source is present and obsolete JNI bridge is absent": "class NocturneGoogleMergeLogin" in login and "EmptyJniArgumentArray" not in login,
+              "v3.3 one-use pending handoff": "LOBBYGUARDIAN_PENDING_LOGIN" in login and "EmptyJniArgumentArray" not in login,
               "Unity runner invokes NocturneGoogleMergeLogin entrypoint once": len(re.findall(r"NocturneGoogleMergeLogin\.[A-Za-z_]\w*\(\);", runner)) == 1,
               "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1 and plugin.count("AddTracked<NocturneGoogleMergeLoginRunner>();") == 0,
               "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
@@ -1075,7 +883,8 @@ jobs:
               temp, "w", zipfile.ZIP_DEFLATED, compresslevel=9
           ) as dst:
               for info in src.infolist():
-                  if info.filename != entry:
+                  lower = info.filename.lower()
+                  if info.filename != entry and not (lower.startswith("plugins/") and "lobbyguardian" in lower and lower.endswith(".dll")):
                       dst.writestr(info, src.read(info.filename))
               dst.write(plugin, entry)
 
@@ -1332,6 +1141,7 @@ jobs:
               b"ToggleRequest",
               b"NocturneGoogleMergeLogin",
               b"NocturneGoogleMergeLoginRunner",
+              b"LOBBYGUARDIAN_PENDING_LOGIN",
           ):
               encoded = required.decode("ascii").encode("utf-16le")
               if required not in plugin_data and encoded not in plugin_data:
