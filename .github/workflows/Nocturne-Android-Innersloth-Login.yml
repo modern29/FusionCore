@@ -415,8 +415,9 @@ jobs:
 
               internal static void DecorateLobbyRow(GameContainer row)
               {
-                  if (row == null) return;
-                  var existingMeta = row.transform.Find("LobbyExtraMeta");
+                  if (row == null || row.capacity == null) return;
+                  var capParent = row.capacity.transform.parent ?? row.transform;
+                  var existingMeta = capParent.Find("LobbyExtraMeta");
                   if (!NocturneConfig.RichLobbyRows.Value)
                   {
                       if (existingMeta != null) existingMeta.gameObject.SetActive(false);
@@ -429,24 +430,17 @@ jobs:
                   TMPro.TextMeshPro metaTmp = null;
                   if (existingMeta == null)
                   {
-                      var go = new UnityEngine.GameObject("LobbyExtraMeta");
-                      go.transform.SetParent(row.transform, false);
-                      go.transform.localPosition = new UnityEngine.Vector3(-1.35f, 0f, -0.1f);
-                      go.transform.localScale = UnityEngine.Vector3.one;
-                      if (row.capacity != null) go.layer = row.capacity.gameObject.layer;
-                      metaTmp = go.AddComponent<TMPro.TextMeshPro>();
-                      if (row.capacity != null)
-                      {
-                          if (row.capacity.font != null) metaTmp.font = row.capacity.font;
-                          metaTmp.sortingLayerID = row.capacity.sortingLayerID;
-                          metaTmp.sortingOrder = row.capacity.sortingOrder + 1;
-                      }
-                      metaTmp.fontSize = 1.55f;
+                      metaTmp = UnityEngine.Object.Instantiate(row.capacity, capParent);
+                      metaTmp.name = "LobbyExtraMeta";
+                      var cp = row.capacity.transform.localPosition;
+                      metaTmp.transform.localPosition = new UnityEngine.Vector3(cp.x - 3.65f, cp.y - 0.12f, cp.z);
+                      metaTmp.transform.localScale = row.capacity.transform.localScale;
+                      metaTmp.fontSize = row.capacity.fontSize * 0.72f;
                       metaTmp.alignment = TMPro.TextAlignmentOptions.Left;
                       metaTmp.enableWordWrapping = false;
                       metaTmp.richText = true;
                       var rt = metaTmp.rectTransform;
-                      if (rt != null) rt.sizeDelta = new UnityEngine.Vector2(2.6f, 0.8f);
+                      if (rt != null) rt.sizeDelta = new UnityEngine.Vector2(2.4f, 0.9f);
                   }
                   else
                   {
