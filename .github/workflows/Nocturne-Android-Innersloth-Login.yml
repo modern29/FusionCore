@@ -416,8 +416,7 @@ jobs:
               internal static void DecorateLobbyRow(GameContainer row)
               {
                   if (row == null || row.capacity == null) return;
-                  var capParent = row.capacity.transform.parent ?? row.transform;
-                  var existingMeta = capParent.Find("LobbyExtraMeta");
+                  var existingMeta = row.transform.Find("LobbyExtraMeta");
                   if (!NocturneConfig.RichLobbyRows.Value)
                   {
                       if (existingMeta != null) existingMeta.gameObject.SetActive(false);
@@ -430,17 +429,14 @@ jobs:
                   TMPro.TextMeshPro metaTmp = null;
                   if (existingMeta == null)
                   {
-                      metaTmp = UnityEngine.Object.Instantiate(row.capacity, capParent);
+                      metaTmp = UnityEngine.Object.Instantiate(row.capacity, row.transform);
                       metaTmp.name = "LobbyExtraMeta";
-                      var cp = row.capacity.transform.localPosition;
-                      metaTmp.transform.localPosition = new UnityEngine.Vector3(cp.x - 3.65f, cp.y - 0.12f, cp.z);
-                      metaTmp.transform.localScale = row.capacity.transform.localScale;
                       metaTmp.fontSize = row.capacity.fontSize * 0.72f;
-                      metaTmp.alignment = TMPro.TextAlignmentOptions.Left;
+                      metaTmp.alignment = TMPro.TextAlignmentOptions.Center;
                       metaTmp.enableWordWrapping = false;
                       metaTmp.richText = true;
                       var rt = metaTmp.rectTransform;
-                      if (rt != null) rt.sizeDelta = new UnityEngine.Vector2(2.4f, 0.9f);
+                      if (rt != null) rt.sizeDelta = new UnityEngine.Vector2(2.4f, 0.8f);
                   }
                   else
                   {
@@ -450,10 +446,13 @@ jobs:
 
                   if (metaTmp != null)
                   {
-                      var lines = new List<string>(3)
+                      var capPos = row.capacity.transform.position;
+                      float targetX = row.transform.TransformPoint(new UnityEngine.Vector3(-0.75f, 0f, 0f)).x;
+                      metaTmp.transform.position = new UnityEngine.Vector3(targetX, capPos.y - 0.08f, capPos.z);
+
+                      var lines = new List<string>(2)
                       {
                           $"<#fb0>{GameCode.IntToGameName(listing.GameId)}</color>  <#e5e7eb>{FormatAge(listing.Age)}</color>",
-                          $"<#c084fc>{PlatformLabel(listing.Platform)}</color>",
                       };
                       if (server)
                           lines.Add($"<#0fb>{listing.IPString}:{listing.Port}</color>");
