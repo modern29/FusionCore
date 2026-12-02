@@ -339,6 +339,149 @@ jobs:
           print("Android Nocturne source prepared successfully.")
           PY
 
+      - name: Apply Android UX fixes for nameplate flicker, search keyboard, and lobby list
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path("nocturne-src/src")
+
+          # 1. Fix overhead nameplate flickering in VisualPatches.cs by reasserting cached text when settled
+          visual_path = root / "Patches/VisualPatches.cs"
+          visual = visual_path.read_text(encoding="utf-8-sig")
+          settled_old = (
+              "        byte playerId = player.PlayerId;\n"
+              "        if (NameSettled(playerId, now))\n"
+              "        {\n"
+              "            return;\n"
+              "        }"
+          )
+          settled_new = (
+              "        byte playerId = player.PlayerId;\n"
+              "        if (NameSettled(playerId, now))\n"
+              "        {\n"
+              "            if (CachedNameDisplays.TryGetValue(playerId, out string settledDisplay) && player.cosmetics?.nameText != null)\n"
+              "            {\n"
+              "                if (!string.Equals(player.cosmetics.nameText.text, settledDisplay, StringComparison.Ordinal))\n"
+              "                    player.cosmetics.nameText.text = settledDisplay;\n"
+              "            }\n"
+              "            return;\n"
+              "        }"
+          )
+          if settled_old not in visual:
+              raise SystemExit("Expected NameSettled block not found in VisualPatches.cs")
+          visual = visual.replace(settled_old, settled_new, 1)
+          visual_path.write_text(visual, encoding="utf-8")
+
+          # 2. Fix lobby list row text size and platform overlap in LobbyBrowserPatches.cs
+          lobby_path = root / "Patches/LobbyBrowserPatches.cs"
+          lobby = lobby_path.read_text(encoding="utf-8-sig")
+          lobby_pattern = re.compile(
+              r"internal static void DecorateLobbyRow\(GameContainer row\)\s*\{.*?row\.capacity\.text = .*?;\s*\}",
+              re.S,
+          )
+          lobby_new = """internal static void DecorateLobbyRow(GameContainer row)
+              {
+                  if (!NocturneConfig.RichLobbyRows.Value)
+                  {
+                      return;
+                  }
+
+                  GameListing listing = row.gameListing;
+                  string capacity = row.capacity.text;
+                  bool server = NocturneConfig.CustomServerEnabled.Value;
+                  var details = new List<string>(4)
+                  {
+                      $"{capacity}  <#fb0>{GameCode.IntToGameName(listing.GameId)}</color>  {FormatAge(listing.Age)}",
+                      $"<#b0f>{PlatformLabel(listing.Platform)}</color>",
+                  };
+                  if (server)
+                      details.Add($"<#0fb>{listing.IPString}:{listing.Port}</color>");
+
+                  row.capacity.text = (server ? "<size=65%>" : "<size=72%>") + string.Join("\\n", details) + "</size>";
+              }"""
+          lobby, lobby_count = lobby_pattern.subn(lobby_new, lobby, count=1)
+          if lobby_count != 1:
+              raise SystemExit(f"Expected one DecorateLobbyRow method in LobbyBrowserPatches.cs, found {lobby_count}")
+          lobby_path.write_text(lobby, encoding="utf-8")
+
+          # 3. Fix Android soft keyboard in NocturneMenu.Widgets.cs CustomText()
+          widgets_path = root / "Menu/NocturneMenu.Widgets.cs"
+          widgets = widgets_path.read_text(encoding="utf-8-sig")
+          custom_anchor = "    private string CustomText(Rect r, string text, string key, int max = 24, GUIStyle st = null, float pad = 10f)"
+          if custom_anchor not in widgets:
+              raise SystemExit("CustomText method not found in NocturneMenu.Widgets.cs")
+
+          widgets = widgets.replace(
+              custom_anchor,
+              "    private static UnityEngine.TouchScreenKeyboard _androidKeyboard;\n"
+              "    private static string _androidKeyboardKey;\n\n"
+              + custom_anchor,
+              1,
+          )
+
+          focus_old = (
+              "        Event e = NocturneStyle.Ev;\n"
+              "        if (e != null && NocturneStyle.Is(EventType.MouseDown))\n"
+              "            _textFocus = Ui.In(r, NocturneStyle.Mouse) ? key : (_textFocus == key ? null : _textFocus);"
+          )
+          focus_new = (
+              "        Event e = NocturneStyle.Ev;\n"
+              "        if (e != null && NocturneStyle.Is(EventType.MouseDown))\n"
+              "        {\n"
+              "            bool hit = Ui.In(r, NocturneStyle.Mouse);\n"
+              "            _textFocus = hit ? key : (_textFocus == key ? null : _textFocus);\n"
+              "            if (hit)\n"
+              "            {\n"
+              "                try\n"
+              "                {\n"
+              "                    _androidKeyboard = UnityEngine.TouchScreenKeyboard.Open(text ?? string.Empty, UnityEngine.TouchScreenKeyboardType.Default, false, false, false, false, string.Empty, max);\n"
+              "                    _androidKeyboardKey = key;\n"
+              "                }\n"
+              "                catch (System.Exception) { }\n"
+              "            }\n"
+              "            else if (_androidKeyboardKey == key)\n"
+              "            {\n"
+              "                _androidKeyboard = null;\n"
+              "                _androidKeyboardKey = null;\n"
+              "            }\n"
+              "        }\n\n"
+              "        if (_textFocus == key && _androidKeyboard != null && _androidKeyboardKey == key)\n"
+              "        {\n"
+              "            try\n"
+              "            {\n"
+              "                string kbText = _androidKeyboard.text;\n"
+              "                if (kbText != null)\n"
+              "                {\n"
+              "                    if (kbText.Length > max) kbText = kbText.Substring(0, max);\n"
+              "                    text = kbText;\n"
+              "                }\n"
+              "                var kbStatus = _androidKeyboard.status;\n"
+              "                if (kbStatus == UnityEngine.TouchScreenKeyboard.Status.Done || kbStatus == UnityEngine.TouchScreenKeyboard.Status.Canceled || kbStatus == UnityEngine.TouchScreenKeyboard.Status.LostFocus)\n"
+              "                {\n"
+              "                    _androidKeyboard = null;\n"
+              "                    _androidKeyboardKey = null;\n"
+              "                    _textFocus = null;\n"
+              "                }\n"
+              "            }\n"
+              "            catch (System.Exception)\n"
+              "            {\n"
+              "                _androidKeyboard = null;\n"
+              "                _androidKeyboardKey = null;\n"
+              "            }\n"
+              "        }"
+          )
+          if focus_old not in widgets:
+              raise SystemExit("Expected CustomText focus block not found in NocturneMenu.Widgets.cs")
+          widgets = widgets.replace(focus_old, focus_new, 1)
+          widgets_path.write_text(widgets, encoding="utf-8")
+
+          print("Applied Android UX fixes: nameplate stability, lobby row sizing, and search soft keyboard.")
+          PY
+
       - name: Add managed Android menu-toggle bridge
         shell: bash
         run: |
@@ -940,13 +1083,16 @@ jobs:
 
           import android.app.Activity;
           import android.content.Context;
+          import android.content.SharedPreferences;
           import android.graphics.Color;
           import android.graphics.Typeface;
           import android.graphics.drawable.GradientDrawable;
           import android.util.Log;
           import android.util.TypedValue;
           import android.view.Gravity;
+          import android.view.MotionEvent;
           import android.view.View;
+          import android.view.ViewConfiguration;
           import android.view.ViewGroup;
           import android.widget.FrameLayout;
           import android.widget.TextView;
@@ -959,6 +1105,9 @@ jobs:
               private static final String TAG = "NocturneAndroidOverlay";
               private static final int VIEW_ID = 0x4e4f4354;
               private static final String MARKER = "nocturne-menu-toggle";
+              private static final String PREFS = "nocturne_overlay";
+              private static final String KEY_X = "btn_x";
+              private static final String KEY_Y = "btn_y";
 
               private NocturneAndroidOverlay() { }
 
@@ -986,27 +1135,82 @@ jobs:
                       button.setId(VIEW_ID);
                       button.setText("NOCTURNE");
                       button.setTextColor(Color.WHITE);
-                      button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                      button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
                       button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
                       button.setGravity(Gravity.CENTER);
                       button.setAllCaps(false);
-                      int horizontal = dp(activity, 14);
-                      int vertical = dp(activity, 9);
+                      int horizontal = dp(activity, 10);
+                      int vertical = dp(activity, 5);
                       button.setPadding(horizontal, vertical, horizontal, vertical);
 
                       GradientDrawable background = new GradientDrawable();
                       background.setColor(0xEE24183A);
-                      background.setCornerRadius(dp(activity, 12));
+                      background.setCornerRadius(dp(activity, 9));
                       background.setStroke(dp(activity, 1), 0xFFB78CFF);
                       button.setBackground(background);
                       button.setElevation(dp(activity, 7));
                       button.setContentDescription("Open Nocturne menu");
-                      button.setOnClickListener(view -> writeToggleMarker(activity));
 
-                      FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                              dp(activity, 124), dp(activity, 44), Gravity.TOP | Gravity.END);
-                      params.topMargin = dp(activity, 18);
-                      params.rightMargin = dp(activity, 14);
+                      int width = dp(activity, 86);
+                      int height = dp(activity, 30);
+                      SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                      int screenW = decor.getWidth() > 0 ? decor.getWidth() : activity.getResources().getDisplayMetrics().widthPixels;
+                      int screenH = decor.getHeight() > 0 ? decor.getHeight() : activity.getResources().getDisplayMetrics().heightPixels;
+                      int defaultX = Math.max(0, screenW - width - dp(activity, 14));
+                      int defaultY = dp(activity, 14);
+                      int savedX = Math.max(0, Math.min(prefs.getInt(KEY_X, defaultX), Math.max(0, screenW - width)));
+                      int savedY = Math.max(0, Math.min(prefs.getInt(KEY_Y, defaultY), Math.max(0, screenH - height)));
+
+                      FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(width, height, Gravity.TOP | Gravity.START);
+                      params.leftMargin = savedX;
+                      params.topMargin = savedY;
+
+                      final int touchSlop = ViewConfiguration.get(activity).getScaledTouchSlop();
+                      button.setOnTouchListener(new View.OnTouchListener() {
+                          private float downRawX;
+                          private float downRawY;
+                          private int startLeft;
+                          private int startTop;
+                          private boolean moved;
+
+                          @Override
+                          public boolean onTouch(View v, MotionEvent event) {
+                              FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) v.getLayoutParams();
+                              switch (event.getActionMasked()) {
+                                  case MotionEvent.ACTION_DOWN:
+                                      downRawX = event.getRawX();
+                                      downRawY = event.getRawY();
+                                      startLeft = lp.leftMargin;
+                                      startTop = lp.topMargin;
+                                      moved = false;
+                                      return true;
+                                  case MotionEvent.ACTION_MOVE:
+                                      float dx = event.getRawX() - downRawX;
+                                      float dy = event.getRawY() - downRawY;
+                                      if (!moved && (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop)) {
+                                          moved = true;
+                                      }
+                                      if (moved) {
+                                          int maxW = Math.max(0, decor.getWidth() - v.getWidth());
+                                          int maxH = Math.max(0, decor.getHeight() - v.getHeight());
+                                          lp.leftMargin = Math.max(0, Math.min(Math.round(startLeft + dx), maxW));
+                                          lp.topMargin = Math.max(0, Math.min(Math.round(startTop + dy), maxH));
+                                          v.setLayoutParams(lp);
+                                      }
+                                      return true;
+                                  case MotionEvent.ACTION_UP:
+                                      if (moved) {
+                                          prefs.edit().putInt(KEY_X, lp.leftMargin).putInt(KEY_Y, lp.topMargin).apply();
+                                      } else {
+                                          writeToggleMarker(activity);
+                                      }
+                                      return true;
+                                  default:
+                                      return false;
+                              }
+                          }
+                      });
+
                       decor.addView(button, params);
                       Log.i(TAG, "Native Nocturne menu button attached");
                   } catch (Throwable error) {
