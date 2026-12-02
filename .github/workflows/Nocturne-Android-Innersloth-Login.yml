@@ -1,252 +1,1104 @@
-
-name: Migrate Nocturne Login to LobbyGuardian LG28
+name: Nocturne Android APK (Innersloth Login) fix
 
 on:
   workflow_dispatch:
+    inputs:
+      game_libs_version:
+        description: "BepInEx version used by the Android runtime"
+        required: true
+        default: "6.0.0-be.788"
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: nocturne-android-innersloth-login-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  migrate:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 55
+    env:
+      BEPINEX_VERSION: ${{ inputs.game_libs_version || '6.0.0-be.788' }}
 
     steps:
       - name: Checkout FusionCore
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Replace old v3.3 login step
+      - name: Restore Android BootstrapActivity source
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error https://raw.githubusercontent.com/modern29/FusionCore/9ab574aa8759c29b34a7a2ad1af5260237d52e0/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java --output fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          grep -q 'configureRuntimeTempDirectory' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          echo "Restored known-good BootstrapActivity.java."
+      - name: Set Android app-private HOME and XDG cache directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+
+          java = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
+          code = java.read_text(encoding="utf-8")
+          pattern = re.compile(r"^([ \t]*)Os\.setenv\(\"TEMP\",[ \t]*path,[ \t]*true\);[ \t]*$", re.MULTILINE)
+          matches = list(pattern.finditer(code))
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one Os.setenv TEMP setup in BootstrapActivity.java.")
+
+          match = matches[0]
+          indent = match.group(1)
+          java_lines = [
+              "// Keep MonoMod/Harmony cache files inside app-private storage.",
+              'java.io.File homeDir = new java.io.File(getFilesDir(), "nocturne-home");',
+              'java.io.File cacheHome = new java.io.File(homeDir, ".cache");',
+              'java.io.File configHome = new java.io.File(homeDir, ".config");',
+              "if (!cacheHome.isDirectory() && !cacheHome.mkdirs()) {",
+              '    throw new java.io.IOException("Could not create app-private cache directory: " + cacheHome);',
+              "}",
+              "if (!configHome.isDirectory() && !configHome.mkdirs()) {",
+              '    throw new java.io.IOException("Could not create app-private config directory: " + configHome);',
+              "}",
+              'android.system.Os.setenv("HOME", homeDir.getAbsolutePath(), true);',
+              'android.system.Os.setenv("XDG_CACHE_HOME", cacheHome.getAbsolutePath(), true);',
+              'android.system.Os.setenv("XDG_CONFIG_HOME", configHome.getAbsolutePath(), true);',
+          ]
+          addition = "\n".join(indent + line for line in java_lines)
+          code = code[:match.end()] + "\n" + addition + code[match.end():]
+          java.write_text(code, encoding="utf-8")
+          print("Added app-private HOME, .cache, and .config environment paths.")
+          PYCODE
+          grep -q 'Os.setenv("HOME"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          grep -q 'Os.setenv("XDG_CACHE_HOME"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          grep -q 'Os.setenv("XDG_CONFIG_HOME"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
+          echo 'Verified Android HOME/XDG cache setup.'
+
+
+      - name: Configure Android app-private HOME and XDG cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+
+          python3 - <<'PYCODE'
+          from pathlib import Path
+
+          path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
+          source = path.read_text()
+
+          anchor = '        Os.setenv("TEMP", path, true);'
+          if source.count(anchor) != 1:
+              raise SystemExit("Could not find the expected TEMP environment setup.")
+
+          addition = anchor + """
+
+                  // Keep MonoMod and Harmony cache files inside app-private storage.
+                  File home = new File(getFilesDir(), "nocturne-home");
+                  File cache = new File(home, ".cache");
+                  File config = new File(home, ".config");
+
+                  if (!home.isDirectory() && !home.mkdirs())
+                      throw new IOException("Cannot create app HOME: " + home);
+                  if (!cache.isDirectory() && !cache.mkdirs())
+                      throw new IOException("Cannot create app cache: " + cache);
+                  if (!config.isDirectory() && !config.mkdirs())
+                      throw new IOException("Cannot create app config: " + config);
+
+                  Os.setenv("HOME", home.getAbsolutePath(), true);
+                  Os.setenv("XDG_CACHE_HOME", cache.getAbsolutePath(), true);
+                  Os.setenv("XDG_CONFIG_HOME", config.getAbsolutePath(), true);
+                  Log.i("FusionCore", "Configured app-private HOME: " + home);
+          """
+
+          path.write_text(source.replace(anchor, addition, 1))
+          print("Android HOME and cache configuration installed.")
+          PYCODE
+      - name: Extract supplied Android interop assemblies
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="interop/nocturne-full-interop(1).zip"
+          test -s "$ARCHIVE" || { echo "Missing $ARCHIVE in repository"; exit 1; }
+          mkdir -p /tmp/nocturne-android-interop
+          unzip -oq "$ARCHIVE" -d /tmp/nocturne-android-interop
+          test -s /tmp/nocturne-android-interop/Assembly-CSharp.dll
+          test -s /tmp/nocturne-android-interop/Il2CppInterop.Runtime.dll
+
+      - name: Checkout pinned Nocturne source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/Veltrix-s/OnyxMenu.git nocturne-src
+          git -C nocturne-src checkout 7779298c15553baeabab95d8ab92b369d3a3af14
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Configure NuGet feeds
+        shell: bash
+        run: |
+          dotnet nuget remove source nuget.org || true
+          dotnet nuget remove source bepinex || true
+          dotnet nuget add source https://api.nuget.org/v3/index.json --name nuget.org
+          dotnet nuget add source https://nuget.bepinex.dev/v3/index.json --name bepinex
+
+      - name: Prepare Android-compatible Nocturne project
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
           import os
-          import textwrap
+          import re
+          import xml.etree.ElementTree as ET
 
-          target = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
+          root = Path("nocturne-src/src")
+          project = root / "Nocturne.csproj"
+          plugin = root / "Core/NocturnePlugin.cs"
+          chat = root / "Chat/ChatPatches.cs"
+          player_gfx = root / "Music/PlayerGfx.cs"
 
-          if not target.is_file():
-              raise SystemExit("Target Nocturne login workflow is missing")
+          for p in (project, plugin, chat, player_gfx):
+              if not p.is_file():
+                  raise SystemExit(f"Required upstream source missing: {p}")
 
-          text = target.read_text(encoding="utf-8")
+          source = plugin.read_text(encoding="utf-8-sig")
 
-          begin_marker = "      - name: Install Innersloth paste control and exact v3.3 one-use login handoff"
-          end_marker = "      - name: Add Android browser Share handoff for Innersloth sign-in"
+          gate = '[BepInProcess("Among Us.exe")]'
+          if gate not in source:
+              raise SystemExit("Expected Windows BepInProcess gate was not found")
+          source = source.replace(gate + "\n", "", 1)
 
-          begin = text.find(begin_marker)
-          end = text.find(end_marker, begin + 1)
+          startup = (
+              "        NocturneDependencies.Setup();\n"
+              "        Logger = Log;\n"
+              "        NocturneDependencies.FlushLog();"
+          )
+          if startup in source:
+              source = source.replace(startup, "        Logger = Log;", 1)
 
-          if begin < 0 or end < 0:
-              raise SystemExit("Could not find the old v3.3 login step boundaries")
+          # Use the app-private temporary directory provided by BootstrapActivity.
+          temp_anchor = "        ErrLog.Start();\n\n        InstallHarmonyXNoiseFilter();"
+          temp_replacement = (
+              "        ErrLog.Start();\n\n"
+              "        // Use app-private temp storage on Android.\n"
+              "        try\n"
+              "        {\n"
+              "            var androidTemp = System.Environment.GetEnvironmentVariable(\"TMPDIR\");\n"
+              "            if (!string.IsNullOrWhiteSpace(androidTemp))\n"
+              "            {\n"
+              "                System.IO.Directory.CreateDirectory(androidTemp);\n"
+              "                System.Environment.SetEnvironmentVariable(\"TMPDIR\", androidTemp);\n"
+              "                System.Environment.SetEnvironmentVariable(\"TMP\", androidTemp);\n"
+              "                System.Environment.SetEnvironmentVariable(\"TEMP\", androidTemp);\n"
+              "                Logger.LogInfo(\"Using app-private Android temp directory: \" + androidTemp);\n"
+              "            }\n"
+              "            else\n"
+              "            {\n"
+              "                Logger.LogWarning(\"TMPDIR was not provided by the Android bootstrap.\");\n"
+              "            }\n"
+              "        }\n"
+              "        catch (System.Exception tempError)\n"
+              "        {\n"
+              "            Logger.LogError(\"Could not prepare Android temp directory: \" + tempError);\n"
+              "        }\n\n"
+              "        InstallHarmonyXNoiseFilter();"
+          )
 
-          step = textwrap.indent(
-              os.environ["__LG28_STEP__"].rstrip(),
-              "      "
-          ) + "\n"
+          if temp_anchor not in source:
+              raise SystemExit("Expected plugin startup/temp anchor not found")
+          source = source.replace(temp_anchor, temp_replacement, 1)
 
-          target.write_text(
-              text[:begin] + step + text[end:],
+          # Guard Harmony patching so a patch failure does not block menu initialization.
+          patch_pattern = (
+              r"(?m)^(?P<indent>[ \t]*)"
+              r"_harmony\.PatchAll\(typeof\(NocturnePlugin\)\.Assembly\);[ \t]*$"
+          )
+
+          def guard_patch(match):
+              indent = match.group("indent")
+              return (
+                  f"{indent}_harmonyRef = _harmony;\n"
+                  f"{indent}try\n"
+                  f"{indent}{{\n"
+                  f"{indent}    var patchAssembly = typeof(NocturnePlugin).Assembly;\n"
+                  f"{indent}    foreach (var patchType in patchAssembly.GetTypes())\n"
+                  f"{indent}    {{\n"
+                  f"{indent}        try\n"
+                  f"{indent}        {{\n"
+                  f"{indent}            _harmony.PatchAll(patchType);\n"
+                  f"{indent}            Logger.LogInfo(\"Processed Harmony patch type: \" + patchType.FullName);\n"
+                  f"{indent}        }}\n"
+                  f"{indent}        catch (System.Exception typePatchError)\n"
+                  f"{indent}        {{\n"
+                  f"{indent}            Logger.LogError(\"Skipped incompatible Harmony patch type \" + patchType.FullName + \": \" + typePatchError);\n"
+                  f"{indent}        }}\n"
+                  f"{indent}    }}\n"
+                  f"{indent}}}\n"
+                  f"{indent}catch (System.Exception patchError)\n"
+                  f"{indent}{{\n"
+                  f"{indent}    Logger.LogError(\"Harmony patch enumeration failed on Android; continuing with Nocturne UI initialization: \" + patchError);\n"
+                  f"{indent}}}"
+              )
+
+          source, patch_count = re.subn(patch_pattern, guard_patch, source)
+          if patch_count != 1:
+              raise SystemExit(f"Expected exactly one Harmony PatchAll call, found {patch_count}")
+
+          # Replace AddTracked<T> by matching its C# structure, not whitespace-sensitive text.
+          add_pattern = re.compile(
+              r"(?ms)^    private void AddTracked<T>\(\) where T : MonoBehaviour\n"
+              r"    \{\n"
+              r"        T comp = AddComponent<T>\(\);\n"
+              r"        if \(comp != null\)\n"
+              r"            _components\.Add\(comp\);\n"
+              r"    \}"
+          )
+          new_add = "\n".join([
+              "    private void AddTracked<T>() where T : MonoBehaviour",
+              "    {",
+              "        try",
+              "        {",
+              "            T comp = AddComponent<T>();",
+              "            if (comp != null)",
+              "            {",
+              "                _components.Add(comp);",
+              "                Logger?.LogInfo(\"Initialized Nocturne component: \" + typeof(T).FullName);",
+              "            }",
+              "            else",
+              "            {",
+              "                Logger?.LogError(\"Nocturne component returned null: \" + typeof(T).FullName);",
+              "            }",
+              "        }",
+              "        catch (System.Exception componentError)",
+              "        {",
+              "            Logger?.LogError(\"Failed to initialize Nocturne component \" + typeof(T).FullName + \": \" + componentError);",
+              "        }",
+              "    }"
+          ])
+          source, add_count = add_pattern.subn(lambda _match: new_add, source)
+          if add_count != 1:
+              raise SystemExit(f"Expected exactly one AddTracked<T> method, found {add_count}")
+
+          # Exclude desktop-only music and Discord components.
+          for call in (
+              "        AddTracked<NocturneMusicPlayer>();\n",
+              "        AddTracked<NocturneDiscordPresence>();\n"
+          ):
+              if call not in source:
+                  raise SystemExit(f"Expected optional registration missing: {call.strip()}")
+              source = source.replace(call, "", 1)
+
+          for call in (
+              "AddTracked<NocturneMenu>();",
+              "AddTracked<NocturneHud>();",
+              "AddTracked<NocturneMenuButton>();"
+          ):
+              if call not in source:
+                  raise SystemExit(f"Required menu registration missing: {call}")
+
+          plugin.write_text(source, encoding="utf-8")
+
+          # Replace unsupported legacy TextBoxTMP caretPos references.
+          chat_source = chat.read_text(encoding="utf-8-sig")
+          if chat_source.count("box.caretPos") != 2:
+              raise SystemExit("Expected exactly two legacy caretPos references")
+          chat.write_text(chat_source.replace("box.caretPos", "cur.Length"), encoding="utf-8")
+
+          # Keep shared graphics utility while removing desktop player dependencies.
+          gfx_source = player_gfx.read_text(encoding="utf-8-sig")
+          if "PlayerPoster.W" not in gfx_source:
+              raise SystemExit("Expected PlayerPoster.W dependency was not found")
+          player_gfx.write_text(gfx_source.replace("PlayerPoster.W", "300f"), encoding="utf-8")
+
+          tree = ET.parse(project)
+          xml = tree.getroot()
+          pg = xml.find("PropertyGroup")
+          if pg is None:
+              pg = ET.SubElement(xml, "PropertyGroup")
+
+          for tag, value in (
+              ("TargetFramework", "net10.0"),
+              ("DefineConstants", "$(DefineConstants);NOCTURNE_ANDROID"),
+              ("CopyLocalLockFileAssemblies", "false")
+          ):
+              node = pg.find(tag)
+              if node is None:
+                  node = ET.SubElement(pg, tag)
+              node.text = value
+
+          for group in xml.findall("ItemGroup"):
+              for item in list(group):
+                  include = item.attrib.get("Include", "").replace("\\", "/").lower()
+                  if item.tag == "ProjectReference" and "winrt/" in include:
+                      group.remove(item)
+                  elif item.tag == "EmbeddedResource" and (
+                      include.endswith(".dll")
+                      or any(x in include for x in ("winrt", "nocturnewinrt"))
+                  ):
+                      group.remove(item)
+
+          android = ET.SubElement(xml, "ItemGroup")
+          ET.SubElement(android, "Compile", {"Remove": "Extras/NocturneDiscordPresence.cs"})
+          ET.SubElement(android, "Compile", {"Remove": "Music/**/*.cs"})
+          ET.SubElement(android, "Compile", {"Include": "Music/PlayerGfx.cs"})
+          ET.SubElement(android, "Compile", {"Remove": "Music/NocturneMusicPlayer.cs"})
+          ET.SubElement(android, "Compile", {"Remove": "Music/PlayerPoster.cs"})
+          ET.SubElement(android, "Compile", {"Remove": "Music/PlayerPanels.cs"})
+          ET.SubElement(android, "Compile", {"Remove": "Music/PlayerCovers.cs"})
+          ET.SubElement(
+              android,
+              "PackageReference",
+              {
+                  "Include": "BepInEx.Unity.IL2CPP",
+                  "Version": os.environ["BEPINEX_VERSION"],
+                  "PrivateAssets": "all",
+                  "ExcludeAssets": "runtime;native"
+              }
+          )
+
+          for target in list(xml.findall("Target")):
+              if target.attrib.get("Name") == "CopyVersionedDll":
+                  xml.remove(target)
+
+          ET.indent(tree, space="  ")
+          tree.write(project, encoding="utf-8", xml_declaration=True)
+          print("Android Nocturne source prepared successfully.")
+          PY
+
+      - name: Add managed Android menu-toggle bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path("nocturne-src/src/Core")
+          plugin = root / "NocturnePlugin.cs"
+          bridge = root / "NocturneAndroidBridge.cs"
+          source = plugin.read_text(encoding="utf-8-sig")
+          anchor = "        AddTracked<NocturneMenuButton>();"
+          if source.count(anchor) != 1:
+              raise SystemExit("Expected exactly one NocturneMenuButton registration")
+          source = source.replace(
+              anchor,
+              anchor + "\n        AddTracked<NocturneAndroidBridge>();",
+              1
+          )
+          plugin.write_text(source, encoding="utf-8")
+
+          bridge_source = r'''using System;
+          using System.IO;
+          using UnityEngine;
+
+          namespace Nocturne;
+
+          public sealed class NocturneAndroidBridge : MonoBehaviour
+          {
+              private float _nextPoll;
+
+              public void Update()
+              {
+                  if (Time.unscaledTime < _nextPoll)
+                      return;
+
+                  _nextPoll = Time.unscaledTime + 0.10f;
+
+                  try
+                  {
+                      string temp = Environment.GetEnvironmentVariable("TMPDIR");
+                      if (string.IsNullOrEmpty(temp))
+                          return;
+
+                      string marker = Path.Combine(temp, "nocturne-menu-toggle");
+                      if (!File.Exists(marker))
+                          return;
+
+                      File.Delete(marker);
+                      NocturneMenu.ToggleRequest = true;
+                      NocturnePlugin.Logger?.LogInfo("Native Android Nocturne menu toggle received.");
+                  }
+                  catch (Exception error)
+                  {
+                      NocturnePlugin.Logger?.LogWarning("Android menu-toggle bridge error: " + error);
+                  }
+              }
+          }
+          '''
+          bridge.write_text(bridge_source, encoding="utf-8")
+          print(f"Installed managed bridge: {bridge}")
+          PY
+
+      - name: Restore the complete Nocturne Google Merge login base
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import urllib.request
+
+          url = "https://raw.githubusercontent.com/modern29/FusionCore/00bae73d17902c1a74b2a025c8ac261e4143ed99/.github/workflows/Nocturne-Android-FreeChat.yml"
+          raw = urllib.request.urlopen(url, timeout=60).read().decode("utf-8")
+          begin = raw.find("      - name: Add LobbyGuardian Google Merge Free Chat authentication to Nocturne")
+          finish = raw.find("      - name: Verify source patches before compiling", begin)
+          if begin < 0 or finish < 0:
+              raise SystemExit("Pinned baseline Google Merge source step was not found")
+
+          step = raw[begin:finish]
+          lines = step.splitlines()
+          run_index = next((i for i, line in enumerate(lines) if line == "        run: |"), None)
+          if run_index is None:
+              raise SystemExit("Pinned baseline Google Merge run block is missing")
+
+          script_lines = []
+          for line in lines[run_index + 1:]:
+              if line.startswith("          "):
+                  script_lines.append(line[10:])
+              elif line.strip() == "":
+                  script_lines.append("")
+              else:
+                  break
+
+          script = "\n".join(script_lines).rstrip() + "\n"
+          if "NocturneGoogleMergeLogin.cs" not in script:
+              raise SystemExit("Pinned baseline did not contain the expected Google Merge source generator")
+          subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], check=True)
+
+          login = Path("nocturne-src/src/Core/NocturneGoogleMergeLogin.cs")
+          if not login.is_file() or not login.read_text(encoding="utf-8-sig").strip():
+              raise SystemExit("Baseline Google Merge source was not generated")
+          print("Restored the full Google Merge source and its required imports from the pinned baseline.")
+          PY
+
+      - name: Install LobbyGuardian LG28 Google Merge login and one-use Android handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import base64
+          import re
+          import urllib.request
+          import zlib
+
+          url = "https://raw.githubusercontent.com/modern29/FusionCore/main/.github/workflows/LG28.yml"
+          raw = urllib.request.urlopen(url, timeout=60).read().decode("utf-8")
+
+          def section(name):
+              start = raw.find("      - name: " + name)
+              if start < 0:
+                  raise SystemExit("LG28 step missing: " + name)
+              end = raw.find("\n      - name:", start + 1)
+              return raw[start:] if end < 0 else raw[start:end]
+
+          def payload(name):
+              s = section(name)
+              m = re.search(r"base64\.b64decode\(\s*'''(.*?)'''\s*\)", s, re.S)
+              if not m:
+                  m = re.search(r"base64\.b64decode\(\s*'(.*?)'\s*\)", s, re.S)
+              if not m:
+                  raise SystemExit("LG28 payload missing: " + name)
+              return zlib.decompress(
+                  base64.b64decode(re.sub(r"\s+", "", m.group(1)))
+              ).decode("utf-8")
+
+          login = payload("Add v2.6 Google Merge game-login bridge")
+          bridge = payload("Add Android sign-in link in-memory handoff before launch")
+
+          if "class GoogleMergeLogin" not in login:
+              raise SystemExit("Unexpected LG28 GoogleMergeLogin.cs")
+          if "LOBBYGUARDIAN_PENDING_LOGIN" not in login:
+              raise SystemExit("LG28 pending-login marker missing")
+          if "EmptyJniArgumentArray" in login:
+              raise SystemExit("Obsolete JNI bridge remains")
+          if "class LobbyGuardianAuthBridge" not in bridge:
+              raise SystemExit("LG28 Android bridge class missing")
+          if "setPendingUrl" not in bridge:
+              raise SystemExit("LG28 setPendingUrl method missing")
+
+          ns = re.search(r"\bnamespace\s+([A-Za-z_][\w.]*)", login)
+          cls = re.search(r"\bclass\s+([A-Za-z_]\w*)\b", login)
+          entries = re.findall(
+              r"\bpublic\s+static\s+(?:[\w<>\[\].?]+)\s+([A-Za-z_]\w*)\s*\(",
+              login
+          )
+
+          if not ns or not cls or not entries:
+              raise SystemExit("Could not identify LG28 C# entrypoint")
+
+          entry = entries[0]
+
+          login = re.sub(
+              r"\bnamespace\s+" + re.escape(ns.group(1)) + r"\b",
+              "Nocturne.Core",
+              login,
+              count=1
+          )
+
+          login = re.sub(
+              r"\b" + re.escape(cls.group(1)) + r"\b",
+              "NocturneGoogleMergeLogin",
+              login
+          )
+
+          login = login.replace("LobbyGuardianPlugin", "NocturnePlugin")
+
+          root = Path("nocturne-src/src")
+          login_path = root / "Core/NocturneGoogleMergeLogin.cs"
+          bridge_path = Path(
+              "fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java"
+          )
+
+          login_path.parent.mkdir(parents=True, exist_ok=True)
+          bridge_path.parent.mkdir(parents=True, exist_ok=True)
+
+          login_path.write_text(login, encoding="utf-8")
+          bridge_path.write_text(bridge, encoding="utf-8")
+
+          runner = root / "Core/NocturneGoogleMergeLoginRunner.cs"
+          runner.write_text(
+              "using UnityEngine;\n"
+              "namespace Nocturne.Core\n{\n"
+              "    internal sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour\n"
+              "    {\n"
+              "        private void Update()\n        {\n"
+              "            NocturneGoogleMergeLogin." + entry + "();\n"
+              "        }\n"
+              "    }\n}\n",
               encoding="utf-8"
           )
 
-          print("Successfully replaced the old v3.3 login step.")
-        env:
-          __LG28_STEP__: |
-                  - name: Install LobbyGuardian LG28 Google Merge login and one-use Android handoff
-                    shell: bash
-                    run: |
-                      set -euo pipefail
-                      python3 - <<'PYTHON'
-                      from pathlib import Path
-                      import base64
-                      import re
-                      import urllib.request
-                      import zlib
+          plugin_path = root / "Core/NocturnePlugin.cs"
+          plugin = plugin_path.read_text(encoding="utf-8-sig")
 
-                      lg_url = "https://raw.githubusercontent.com/modern29/FusionCore/main/.github/workflows/LG28.yml"
-                      raw = urllib.request.urlopen(lg_url, timeout=60).read().decode("utf-8")
+          reg = "AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();"
 
-                      def section(name):
-                          start = raw.find("      - name: " + name)
-                          if start < 0:
-                              raise SystemExit("LG28 step missing: " + name)
-                          end = raw.find("\n      - name:", start + 1)
-                          return raw[start:] if end < 0 else raw[start:end]
+          if reg not in plugin:
+              anchor = "        AddTracked<NocturneAndroidBridge>();"
+              if plugin.count(anchor) != 1:
+                  raise SystemExit("Android bridge registration anchor missing or ambiguous")
+              plugin = plugin.replace(anchor, anchor + "\n        " + reg, 1)
 
-                      def payload(name):
-                          s = section(name)
-                          m = re.search(r"base64\.b64decode\(\s*'''(.*?)'''\s*\)", s, re.S)
-                          if not m:
-                              m = re.search(r"base64\.b64decode\(\s*'(.*?)'\s*\)", s, re.S)
-                          if not m:
-                              raise SystemExit("LG28 payload missing: " + name)
+          if plugin.count(reg) != 1:
+              raise SystemExit("Login runner registration is not unique")
 
-                          return zlib.decompress(
-                              base64.b64decode(re.sub(r"\s+", "", m.group(1)))
-                          ).decode("utf-8")
+          plugin_path.write_text(plugin, encoding="utf-8")
 
-                      login = payload("Add v2.6 Google Merge game-login bridge")
-                      bridge = payload("Add Android sign-in link in-memory handoff before launch")
+          selector_path = Path(
+              "fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java"
+          )
+          selector = selector_path.read_text(encoding="utf-8")
 
-                      if "class GoogleMergeLogin" not in login:
-                          raise SystemExit("Unexpected LG28 GoogleMergeLogin.cs")
+          if "LobbyGuardianAuthBridge.setPendingUrl" not in selector:
+              raise SystemExit("SelectorActivity Android handoff is missing")
 
-                      if "LOBBYGUARDIAN_PENDING_LOGIN" not in login:
-                          raise SystemExit("LG28 pending-login marker missing")
+          if "Paste & Use Link" not in selector:
+              raise SystemExit("Existing Nocturne paste UI is missing")
 
-                      if "EmptyJniArgumentArray" in login:
-                          raise SystemExit("Obsolete JNI bridge remains in LG28 source")
-
-                      if "class LobbyGuardianAuthBridge" not in bridge:
-                          raise SystemExit("LG28 Android bridge class missing")
-
-                      if "setPendingUrl" not in bridge:
-                          raise SystemExit("LG28 setPendingUrl method missing")
-
-                      ns = re.search(r"\bnamespace\s+([A-Za-z_][\w.]*)", login)
-                      cls = re.search(r"\bclass\s+([A-Za-z_]\w*)\b", login)
-
-                      entries = re.findall(
-                          r"\bpublic\s+static\s+(?:[\w<>\[\].?]+)\s+([A-Za-z_]\w*)\s*\(",
-                          login
-                      )
-
-                      if not ns or not cls or not entries:
-                          raise SystemExit("Could not identify LG28 C# entrypoint")
-
-                      entry = entries[0]
-
-                      login = re.sub(
-                          r"\bnamespace\s+" + re.escape(ns.group(1)) + r"\b",
-                          "Nocturne.Core",
-                          login,
-                          count=1
-                      )
-
-                      login = re.sub(
-                          r"\b" + re.escape(cls.group(1)) + r"\b",
-                          "NocturneGoogleMergeLogin",
-                          login
-                      )
-
-                      login = login.replace("LobbyGuardianPlugin", "NocturnePlugin")
-
-                      root = Path("nocturne-src/src")
-
-                      login_path = root / "Core/NocturneGoogleMergeLogin.cs"
-
-                      bridge_path = Path(
-                          "fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java"
-                      )
-
-                      login_path.parent.mkdir(parents=True, exist_ok=True)
-                      bridge_path.parent.mkdir(parents=True, exist_ok=True)
-
-                      login_path.write_text(login, encoding="utf-8")
-                      bridge_path.write_text(bridge, encoding="utf-8")
-
-                      runner = root / "Core/NocturneGoogleMergeLoginRunner.cs"
-
-                      runner.write_text(
-                          "using UnityEngine;\n"
-                          "namespace Nocturne.Core\n{\n"
-                          "    internal sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour\n"
-                          "    {\n"
-                          "        private void Update()\n        {\n"
-                          "            NocturneGoogleMergeLogin." + entry + "();\n"
-                          "        }\n"
-                          "    }\n}\n",
-                          encoding="utf-8"
-                      )
-
-                      plugin_path = root / "Core/NocturnePlugin.cs"
-                      plugin = plugin_path.read_text(encoding="utf-8-sig")
-
-                      reg = "AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();"
-
-                      if reg not in plugin:
-                          anchor = "        AddTracked<NocturneAndroidBridge>();"
-
-                          if plugin.count(anchor) != 1:
-                              raise SystemExit(
-                                  "Cannot register LG28 runner: Android bridge anchor missing or ambiguous"
-                              )
-
-                          plugin = plugin.replace(
-                              anchor,
-                              anchor + "\n        " + reg,
-                              1
-                          )
-
-                      if plugin.count(reg) != 1:
-                          raise SystemExit("LG28 login runner registration is not unique")
-
-                      plugin_path.write_text(plugin, encoding="utf-8")
-
-                      selector_path = Path(
-                          "fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java"
-                      )
-
-                      selector = selector_path.read_text(encoding="utf-8")
-
-                      if "LobbyGuardianAuthBridge.setPendingUrl" not in selector:
-                          raise SystemExit("SelectorActivity does not use Android handoff")
-
-                      if "Paste & Use Link" not in selector:
-                          raise SystemExit("Existing Nocturne paste UI is missing")
-
-                      print("PASS: LG28 Google Merge source installed")
-                      print("PASS: LG28 entrypoint identified: " + entry)
-                      print("PASS: Android bridge installed")
-                      print("PASS: existing Nocturne paste UI preserved")
-                      PYTHON
-
-      - name: Validate corrected workflow
+          print("PASS: LG28 source installed")
+          print("Entrypoint identified: " + entry)
+          print("PASS: Android bridge installed")
+          PYTHON
+      - name: Add Android browser Share handoff for Innersloth sign-in
         shell: bash
         run: |
           set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          selector_path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java")
+          selector = selector_path.read_text(encoding="utf-8")
+          intent_import = "import android.content.Intent;"
+          if intent_import not in selector:
+              package = "package dev.allofus.fusioncore;"
+              if package not in selector:
+                  raise SystemExit("SelectorActivity package declaration was not found")
+              selector = selector.replace(package, package + "\n\n" + intent_import, 1)
+
+          install_call = "installInnerslothSignInPasteControl((ViewGroup) root);"
+          if selector.count(install_call) != 1:
+              raise SystemExit("Expected exactly one Innersloth paste-control installation call")
+          if "handleSharedInnerslothSignInIntent(getIntent());" not in selector:
+              selector = selector.replace(install_call, install_call + "\n        handleSharedInnerslothSignInIntent(getIntent());", 1)
+
+          helper_anchor = "    private void populateList() {"
+          helper = r'''    private void handleSharedInnerslothSignInIntent(Intent intent) {
+              if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
+              String shared = null;
+              try {
+                  CharSequence extra = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                  if (extra != null) shared = extra.toString().trim();
+              } catch (RuntimeException ignored) {
+                  // Ignore malformed share payloads; never log the supplied URL.
+              }
+              if (isInnerslothSignInLink(shared)) {
+                  LobbyGuardianAuthBridge.setPendingUrl(shared);
+                  Toast.makeText(this, "Innersloth sign-in link received. Launch Among Us from the game list.", Toast.LENGTH_LONG).show();
+              } else {
+                  Toast.makeText(this, "That shared text is not a valid Innersloth sign-in link.", Toast.LENGTH_LONG).show();
+              }
+              intent.removeExtra(Intent.EXTRA_TEXT);
+          }
+
+          @Override
+          protected void onNewIntent(Intent intent) {
+              super.onNewIntent(intent);
+              setIntent(intent);
+              handleSharedInnerslothSignInIntent(intent);
+          }
+
+          '''
+          if "private void handleSharedInnerslothSignInIntent(Intent intent)" not in selector:
+              if selector.count(helper_anchor) != 1:
+                  raise SystemExit("SelectorActivity helper insertion anchor changed")
+              selector = selector.replace(helper_anchor, helper + helper_anchor, 1)
+          selector_path.write_text(selector, encoding="utf-8")
+
+          manifest_path = Path("fusionApp/src/main/AndroidManifest.xml")
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+          android = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", android)
+          activity = next((node for node in root.iter("activity")
+              if node.attrib.get(f"{{{android}}}name", "").endswith(".SelectorActivity")
+              or node.attrib.get(f"{{{android}}}name") == "dev.allofus.fusioncore.SelectorActivity"), None)
+          if activity is None:
+              raise SystemExit("SelectorActivity declaration not found in AndroidManifest.xml")
+          activity.set(f"{{{android}}}launchMode", "singleTop")
+          has_filter = False
+          for filt in activity.findall("intent-filter"):
+              actions = [e.attrib.get(f"{{{android}}}name") for e in filt.findall("action")]
+              categories = [e.attrib.get(f"{{{android}}}name") for e in filt.findall("category")]
+              mime_types = [e.attrib.get(f"{{{android}}}mimeType") for e in filt.findall("data")]
+              if "android.intent.action.SEND" in actions and "android.intent.category.DEFAULT" in categories and "text/plain" in mime_types:
+                  has_filter = True
+                  break
+          if not has_filter:
+              filt = ET.SubElement(activity, "intent-filter")
+              ET.SubElement(filt, "action", {f"{{{android}}}name": "android.intent.action.SEND"})
+              ET.SubElement(filt, "category", {f"{{{android}}}name": "android.intent.category.DEFAULT"})
+              ET.SubElement(filt, "data", {f"{{{android}}}mimeType": "text/plain"})
+          ET.indent(tree, space="    ")
+          tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+
+          final_selector = selector_path.read_text(encoding="utf-8")
+          final_root = ET.parse(manifest_path).getroot()
+          registered = any(
+              "android.intent.action.SEND" in [action.attrib.get(f"{{{android}}}name") for filt in act.findall("intent-filter") for action in filt.findall("action")]
+              and "android.intent.category.DEFAULT" in [category.attrib.get(f"{{{android}}}name") for filt in act.findall("intent-filter") for category in filt.findall("category")]
+              and "text/plain" in [data.attrib.get(f"{{{android}}}mimeType") for filt in act.findall("intent-filter") for data in filt.findall("data")]
+              for act in final_root.iter("activity")
+          )
+          if "Intent.ACTION_SEND" not in final_selector or "LobbyGuardianAuthBridge.setPendingUrl(shared);" not in final_selector or not registered:
+              raise SystemExit("Android text-share receiver or manifest registration failed verification")
+          print("Installed and verified Android text-share intake for official Innersloth sign-in links.")
+          PYTHON
+
+      - name: Verify launcher and game login wiring before compilation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          selector = Path("fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java").read_text(encoding="utf-8")
+          auth = Path("fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java").read_text(encoding="utf-8")
+          login = Path("nocturne-src/src/Core/NocturneGoogleMergeLogin.cs").read_text(encoding="utf-8-sig")
+          runner = Path("nocturne-src/src/Core/NocturneGoogleMergeLoginRunner.cs").read_text(encoding="utf-8-sig")
+          plugin = Path("nocturne-src/src/Core/NocturnePlugin.cs").read_text(encoding="utf-8-sig")
+          managed_bridge = Path("nocturne-src/src/Core/NocturneAndroidBridge.cs").read_text(encoding="utf-8-sig")
+          bootstrap = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java").read_text(encoding="utf-8")
+
+          checks = {
+              "Visible paste button is created in SelectorActivity": "Paste & Use Link" in selector and "installInnerslothSignInPasteControl((ViewGroup) root);" in selector,
+              "Legacy off-layout button removed": "mergeButton.setOnClickListener" not in selector and selector.count("Paste & Use Link") == 1,
+              "Clipboard and manual field both supported": "ClipboardManager" in selector and "Paste Innersloth sign-in link" in selector,
+              "Official HTTPS host validated": '"accounts.innersloth.com".equalsIgnoreCase(uri.getHost())' in selector,
+              "Token query required": 'uri.getQueryParameter("token")' in selector,
+              "Launcher sends URL to v3.3 bridge": "LobbyGuardianAuthBridge.setPendingUrl(value);" in selector and "setPendingUrl(String" in auth,
+              "Android browser Share intent feeds the same one-use bridge": "Intent.ACTION_SEND" in selector and "handleSharedInnerslothSignInIntent(getIntent());" in selector and "LobbyGuardianAuthBridge.setPendingUrl(shared);" in selector,
+              "SelectorActivity is registered for text/plain shares": "android.intent.action.SEND" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8") and "text/plain" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8") and "android:launchMode=\"singleTop\"" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8"),
+              "v3.3 one-use pending handoff": "LOBBYGUARDIAN_PENDING_LOGIN" in login and "EmptyJniArgumentArray" not in login,
+              "Unity runner calls Tick once": runner.count("NocturneGoogleMergeLogin.Tick();") == 1,
+              "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1,
+              "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
+              "Managed bridge reads same TMPDIR marker": 'Environment.GetEnvironmentVariable("TMPDIR")' in managed_bridge and '"nocturne-menu-toggle"' in managed_bridge,
+              "Bootstrap configures app-private TMPDIR": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap and 'Os.setenv("TMPDIR", path, true)' in bootstrap,
+              "Harmony patches isolated per type": "_harmony.PatchAll(patchType);" in plugin and "Skipped incompatible Harmony patch type" in plugin,
+          }
+          for label, passed in checks.items():
+              print(("PASS: " if passed else "FAIL: ") + label)
+          failed = [label for label, passed in checks.items() if not passed]
+          if failed:
+              raise SystemExit("Login wiring verification failed: " + ", ".join(failed))
+          print("All launcher-to-plugin login wiring checks passed.")
+          PY
+
+      - name: Restore and resolve Android interop references
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT="nocturne-src/src/Nocturne.csproj"
+          dotnet restore "$PROJECT" --verbosity minimal
 
           python3 - <<'PY'
           from pathlib import Path
-          import yaml
+          import xml.etree.ElementTree as ET
 
-          p = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
-          s = p.read_text(encoding="utf-8")
+          dll_root = Path("/tmp/nocturne-android-interop")
+          project = Path("nocturne-src/src/Nocturne.csproj")
+          dlls = {}
 
-          if "a1944bb20269e5fc8a391e01b1997c6e57dfffb3" in s:
-              raise SystemExit("Old v3.3 pinned reference remains")
+          for path in dll_root.rglob("*.dll"):
+              dlls.setdefault(path.stem.lower(), path.resolve())
 
-          if "Install Innersloth paste control and exact v3.3" in s:
-              raise SystemExit("Old v3.3 step remains")
+          if not dlls:
+              raise SystemExit("No DLLs found in supplied Android interop archive")
 
-          yaml.safe_load(s)
+          tree = ET.parse(project)
+          root = tree.getroot()
 
-          print("PASS: YAML parses and old v3.3 reference is gone.")
+          for group in root.findall("ItemGroup"):
+              for ref in group.findall("Reference"):
+                  name = ref.attrib.get("Include", "").split(",")[0].strip().lower()
+                  if name in dlls:
+                      hint = ref.find("HintPath")
+                      if hint is None:
+                          hint = ET.SubElement(ref, "HintPath")
+                      hint.text = str(dlls[name])
+
+          group = ET.SubElement(root, "ItemGroup")
+          existing = {
+              r.attrib.get("Include", "").split(",")[0].strip().lower()
+              for g in root.findall("ItemGroup")
+              for r in g.findall("Reference")
+          }
+
+          for name, path in sorted(dlls.items()):
+              if name in existing:
+                  continue
+              ref = ET.SubElement(group, "Reference", {"Include": path.stem})
+              ET.SubElement(ref, "HintPath").text = str(path)
+              ET.SubElement(ref, "Private").text = "false"
+
+          ET.indent(tree, space="  ")
+          tree.write(project, encoding="utf-8", xml_declaration=True)
+          print(f"Configured {len(dlls)} Android interop DLL references.")
           PY
 
-          git diff --check
+          dotnet build "$PROJECT" --configuration Release --no-restore --verbosity minimal
+          test -s "nocturne-src/src/bin/Release/net10.0/NocturneMenu.dll"
 
-          git diff -- .github/workflows/Nocturne-Android-Innersloth-Login.yml
-
-      - name: Commit corrected workflow
+      - name: Embed Nocturne in FusionCore runtime
         shell: bash
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import zipfile
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          runtime_zip = Path("fusionApp/src/main/assets/BepInEx-arm64.zip")
+          plugin = Path("nocturne-src/src/bin/Release/net10.0/NocturneMenu.dll")
 
-          git add .github/workflows/Nocturne-Android-Innersloth-Login.yml
+          if not runtime_zip.is_file() or not plugin.is_file():
+              raise SystemExit("Runtime ZIP or compiled NocturneMenu.dll is missing")
 
-          if git diff --cached --quiet; then
-            echo "No changes needed."
-            exit 0
-          fi
+          temp = runtime_zip.with_suffix(".zip.tmp")
+          entry = "plugins/NocturneMenu.dll"
 
-          git commit -m "Fix Nocturne Innersloth login with LobbyGuardian LG28"
+          with zipfile.ZipFile(runtime_zip) as src, zipfile.ZipFile(
+              temp, "w", zipfile.ZIP_DEFLATED, compresslevel=9
+          ) as dst:
+              for info in src.infolist():
+                  if info.filename != entry:
+                      dst.writestr(info, src.read(info.filename))
+              dst.write(plugin, entry)
 
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          os.replace(temp, runtime_zip)
+
+          with zipfile.ZipFile(runtime_zip) as check:
+              if entry not in check.namelist():
+                  raise SystemExit("Nocturne plugin failed runtime ZIP verification")
+          PY
+
+      - name: Install native Android Nocturne menu button
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          runtime = Path("fusionApp/src/main/java/dev/allofus/fusioncore/hooks/GameRuntime.java")
+          if not runtime.is_file():
+              raise SystemExit(f"GameRuntime.java not found: {runtime}")
+
+          source = runtime.read_text(encoding="utf-8")
+          resume_anchor = "            original.callActivityOnResume(activity);\n"
+          if source.count(resume_anchor) != 1:
+              raise SystemExit(
+                  "Expected exactly one callActivityOnResume anchor; refusing unsafe edit"
+              )
+          source = source.replace(
+              resume_anchor,
+              resume_anchor
+              + "            if (gameActivities.contains(activity)) NocturneAndroidOverlay.attach(activity);\n",
+              1
+          )
+
+          destroy_anchor = (
+              "            pendingIntents.remove(activity);\n"
+              "            gameActivities.remove(activity);\n"
+          )
+          if source.count(destroy_anchor) != 1:
+              raise SystemExit(
+                  "Expected exactly one callActivityOnDestroy anchor; refusing unsafe edit"
+              )
+          source = source.replace(
+              destroy_anchor,
+              "            if (gameActivities.contains(activity)) NocturneAndroidOverlay.detach(activity);\n"
+              + destroy_anchor,
+              1
+          )
+          runtime.write_text(source, encoding="utf-8")
+
+          overlay = runtime.parent / "NocturneAndroidOverlay.java"
+          overlay_source = r'''package dev.allofus.fusioncore.hooks;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.util.Log;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.FrameLayout;
+          import android.widget.TextView;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.nio.charset.StandardCharsets;
+
+          public final class NocturneAndroidOverlay {
+              private static final String TAG = "NocturneAndroidOverlay";
+              private static final int VIEW_ID = 0x4e4f4354;
+              private static final String MARKER = "nocturne-menu-toggle";
+
+              private NocturneAndroidOverlay() { }
+
+              public static void attach(Activity activity) {
+                  if (activity == null) return;
+                  try {
+                      activity.runOnUiThread(() -> attachOnUiThread(activity));
+                  } catch (Throwable error) {
+                      Log.e(TAG, "Could not schedule native menu button", error);
+                  }
+              }
+
+              private static void attachOnUiThread(Activity activity) {
+                  try {
+                      if (activity.isFinishing() || activity.isDestroyed() || activity.getWindow() == null) return;
+                      View decorView = activity.getWindow().getDecorView();
+                      if (!(decorView instanceof FrameLayout)) {
+                          Log.w(TAG, "Game decor view is not a FrameLayout; overlay skipped");
+                          return;
+                      }
+                      FrameLayout decor = (FrameLayout) decorView;
+                      if (decor.findViewById(VIEW_ID) != null) return;
+
+                      TextView button = new TextView(activity);
+                      button.setId(VIEW_ID);
+                      button.setText("NOCTURNE");
+                      button.setTextColor(Color.WHITE);
+                      button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                      button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                      button.setGravity(Gravity.CENTER);
+                      button.setAllCaps(false);
+                      int horizontal = dp(activity, 14);
+                      int vertical = dp(activity, 9);
+                      button.setPadding(horizontal, vertical, horizontal, vertical);
+
+                      GradientDrawable background = new GradientDrawable();
+                      background.setColor(0xEE24183A);
+                      background.setCornerRadius(dp(activity, 12));
+                      background.setStroke(dp(activity, 1), 0xFFB78CFF);
+                      button.setBackground(background);
+                      button.setElevation(dp(activity, 7));
+                      button.setContentDescription("Open Nocturne menu");
+                      button.setOnClickListener(view -> writeToggleMarker(activity));
+
+                      FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                              dp(activity, 124), dp(activity, 44), Gravity.TOP | Gravity.END);
+                      params.topMargin = dp(activity, 18);
+                      params.rightMargin = dp(activity, 14);
+                      decor.addView(button, params);
+                      Log.i(TAG, "Native Nocturne menu button attached");
+                  } catch (Throwable error) {
+                      Log.e(TAG, "Could not attach native Nocturne menu button", error);
+                  }
+              }
+
+              public static void detach(Activity activity) {
+                  if (activity == null) return;
+                  try {
+                      activity.runOnUiThread(() -> {
+                          try {
+                              if (activity.getWindow() == null) return;
+                              View decor = activity.getWindow().getDecorView();
+                              View button = decor.findViewById(VIEW_ID);
+                              if (button != null && button.getParent() instanceof ViewGroup) {
+                                  ((ViewGroup) button.getParent()).removeView(button);
+                              }
+                          } catch (Throwable error) {
+                              Log.w(TAG, "Could not detach native Nocturne menu button", error);
+                          }
+                      });
+                  } catch (Throwable error) {
+                      Log.w(TAG, "Could not schedule native menu button removal", error);
+                  }
+              }
+
+              private static void writeToggleMarker(Activity activity) {
+                  try {
+                      String tempPath = android.system.Os.getenv("TMPDIR");
+                      if (tempPath == null || tempPath.isEmpty()) {
+                          throw new IllegalStateException("TMPDIR is not configured by BootstrapActivity");
+                      }
+                      File runtimeRoot = new File(tempPath);
+                      if (!runtimeRoot.isDirectory() && !runtimeRoot.mkdirs()) {
+                          throw new IllegalStateException("Cannot create app-private TMPDIR: " + runtimeRoot);
+                      }
+                      File marker = new File(runtimeRoot, MARKER);
+                      try (FileOutputStream output = new FileOutputStream(marker, false)) {
+                          output.write("1".getBytes(StandardCharsets.UTF_8));
+                          output.flush();
+                      }
+                      Log.i(TAG, "Native menu toggle marker written");
+                  } catch (Throwable error) {
+                      Log.e(TAG, "Could not signal Nocturne menu toggle", error);
+                  }
+              }
+
+              private static int dp(Context context, int value) {
+                  return Math.round(value * context.getResources().getDisplayMetrics().density);
+              }
+          }
+          '''
+          overlay.write_text(overlay_source, encoding="utf-8")
+
+          # Fail early if either injected lifecycle hook is missing from the final source.
+          final_source = runtime.read_text(encoding="utf-8")
+          if "NocturneAndroidOverlay.attach(activity)" not in final_source:
+              raise SystemExit("Native menu attach hook was not installed")
+          if "NocturneAndroidOverlay.detach(activity)" not in final_source:
+              raise SystemExit("Native menu detach hook was not installed")
+          print("Installed native Android Nocturne menu button and lifecycle hooks.")
+          PY
+
+      - name: Use preinstalled Java toolchain in CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("settings.gradle.kts")
+          source = path.read_text(encoding="utf-8")
+          block = '''plugins {
+              id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
+          }
+          '''
+          if block not in source:
+              raise SystemExit("Expected Foojay resolver plugin block not found; refusing to alter settings.gradle.kts")
+          path.write_text(source.replace(block, "", 1), encoding="utf-8")
+          print("Using the Java 17 toolchain already installed by setup-java; removed unnecessary Foojay resolver download.")
+          PY
+
+      - name: Build FusionCore APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew :fusionApp:assembleDebug --stacktrace
+
+      - name: Verify Nocturne and native overlay are packaged
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(find fusionApp/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          test -n "$APK"
+          test -s "$APK"
+
+          python3 - "$APK" <<'PY'
+          import sys
+          import zipfile
+          from io import BytesIO
+
+          apk_path = sys.argv[1]
+          with zipfile.ZipFile(apk_path) as apk:
+              assets = [name for name in apk.namelist() if name.endswith("BepInEx-arm64.zip")]
+              if len(assets) != 1:
+                  raise SystemExit(f"Expected one BepInEx-arm64.zip, got {assets}")
+              runtime_data = apk.read(assets[0])
+              dex_files = [name for name in apk.namelist() if name.endswith(".dex")]
+              if not dex_files:
+                  raise SystemExit("APK contains no classes.dex")
+              dex_data = b"".join(apk.read(name) for name in dex_files)
+
+          if b"NocturneAndroidOverlay" not in dex_data:
+              raise SystemExit("Native Nocturne Android overlay is missing from compiled DEX")
+          if b"NOCTURNE" not in dex_data:
+              raise SystemExit("Native Nocturne menu button label is missing from compiled DEX")
+          if b"Paste & Use Link" not in dex_data:
+              raise SystemExit("Innersloth Paste & Use Link control is missing from compiled DEX")
+          if b"LobbyGuardianAuthBridge" not in dex_data or b"setPendingUrl" not in dex_data:
+              raise SystemExit("One-use Android Innersloth handoff bridge is missing from compiled DEX")
+
+          with zipfile.ZipFile(BytesIO(runtime_data)) as runtime:
+              if "plugins/NocturneMenu.dll" not in runtime.namelist():
+                  raise SystemExit("NocturneMenu.dll is missing from embedded runtime")
+              plugin_data = runtime.read("plugins/NocturneMenu.dll")
+
+          for required in (
+              b"NocturneAndroidBridge",
+              b"nocturne-menu-toggle",
+              b"ToggleRequest",
+              b"NocturneGoogleMergeLoginRunner",
+              b"LOBBYGUARDIAN_PENDING_LOGIN",
+          ):
+              encoded = required.decode("ascii").encode("utf-16le")
+              if required not in plugin_data and encoded not in plugin_data:
+                  raise SystemExit(f"Required managed Nocturne/login marker missing from embedded plugin: {required!r}")
+
+          print(f"Verified native Android overlay, menu bridge, and Innersloth login runner in {apk_path}")
+          print("Verified NocturneMenu.dll and the one-use login code are embedded in the APK runtime.")
+          print("NOTE: actual account login must still be confirmed on-device; CI cannot authenticate a user account.")
+          PY
+
+          echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-Android-APK
+          path: ${{ steps.verify.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 14
