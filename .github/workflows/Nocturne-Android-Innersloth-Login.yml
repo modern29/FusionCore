@@ -197,6 +197,7 @@ jobs:
                   f"{indent}    var patchAssembly = typeof(NocturnePlugin).Assembly;\n"
                   f"{indent}    foreach (var patchType in patchAssembly.GetTypes())\n"
                   f"{indent}    {{\n"
+                  f"{indent}        if (patchType.Namespace == \"Nocturne.Patches\" && (patchType.Name.Contains(\"Art\") || patchType.Name.Contains(\"Theme\") || patchType.Name.Contains(\"Stamp\") || patchType.Name == \"NocturneVersionShowerPatch\")) continue;\n"
                   f"{indent}        try\n"
                   f"{indent}        {{\n"
                   f"{indent}            _harmony.PatchAll(patchType);\n"
@@ -261,6 +262,18 @@ jobs:
               if call not in source:
                   raise SystemExit(f"Expected optional registration missing: {call.strip()}")
               source = source.replace(call, "", 1)
+
+          for theme_driver in (
+              "        AddTracked<NocturneMainArtDriver>();\n",
+              "        AddTracked<NocturneLobbyTheme>();\n",
+              "        AddTracked<NocturneStampDriver>();\n",
+              "        AddTracked<NocturneModStampDriver>();\n",
+              "        AddTracked<Patches.NocturneMainArtDriver>();\n",
+              "        AddTracked<Patches.NocturneLobbyTheme>();\n",
+              "        AddTracked<Patches.NocturneStampDriver>();\n",
+              "        AddTracked<Patches.NocturneModStampDriver>();\n",
+          ):
+              source = source.replace(theme_driver, "")
 
           for call in (
               "AddTracked<NocturneMenu>();",
@@ -376,37 +389,102 @@ jobs:
           visual = visual.replace(settled_old, settled_new, 1)
           visual_path.write_text(visual, encoding="utf-8")
 
-          # 2. Fix lobby list row text size and platform overlap in LobbyBrowserPatches.cs
+          # 2. Fix lobby list overlap (place info in empty middle-left space) and add 2.5s auto-refresh
           lobby_path = root / "Patches/LobbyBrowserPatches.cs"
           lobby = lobby_path.read_text(encoding="utf-8-sig")
           lobby_pattern = re.compile(
               r"internal static void DecorateLobbyRow\(GameContainer row\)\s*\{.*?row\.capacity\.text = .*?;\s*\}",
               re.S,
           )
-          lobby_new = """internal static void DecorateLobbyRow(GameContainer row)
+          lobby_new = """internal static FindAGameManager ActiveBrowser;
+              internal static float NextAutoRefresh;
+
+              internal static void TickAutoRefresh()
               {
+                  if (ActiveBrowser == null || !ActiveBrowser.isActiveAndEnabled)
+                      return;
+                  if (UnityEngine.Time.unscaledTime < NextAutoRefresh)
+                      return;
+                  NextAutoRefresh = UnityEngine.Time.unscaledTime + 2.5f;
+                  try
+                  {
+                      ActiveBrowser.RefreshList();
+                  }
+                  catch (System.Exception) { }
+              }
+
+              internal static void DecorateLobbyRow(GameContainer row)
+              {
+                  if (row == null) return;
+                  var existingMeta = row.transform.Find("LobbyExtraMeta");
                   if (!NocturneConfig.RichLobbyRows.Value)
                   {
+                      if (existingMeta != null) existingMeta.gameObject.SetActive(false);
                       return;
                   }
 
                   GameListing listing = row.gameListing;
-                  string capacity = row.capacity.text;
                   bool server = NocturneConfig.CustomServerEnabled.Value;
-                  var details = new List<string>(4)
-                  {
-                      $"{capacity}  <#fb0>{GameCode.IntToGameName(listing.GameId)}</color>  {FormatAge(listing.Age)}",
-                      $"<#b0f>{PlatformLabel(listing.Platform)}</color>",
-                  };
-                  if (server)
-                      details.Add($"<#0fb>{listing.IPString}:{listing.Port}</color>");
 
-                  row.capacity.text = (server ? "<size=65%>" : "<size=72%>") + string.Join("\\n", details) + "</size>";
+                  TMPro.TextMeshPro metaTmp = null;
+                  if (existingMeta == null)
+                  {
+                      var go = new UnityEngine.GameObject("LobbyExtraMeta");
+                      go.transform.SetParent(row.transform, false);
+                      go.transform.localPosition = new UnityEngine.Vector3(-0.95f, 0f, -1f);
+                      go.transform.localScale = UnityEngine.Vector3.one;
+                      metaTmp = go.AddComponent<TMPro.TextMeshPro>();
+                      if (row.capacity != null && row.capacity.font != null)
+                          metaTmp.font = row.capacity.font;
+                      metaTmp.fontSize = 1.55f;
+                      metaTmp.alignment = TMPro.TextAlignmentOptions.Left;
+                      metaTmp.enableWordWrapping = false;
+                      metaTmp.richText = true;
+                      var rt = metaTmp.rectTransform;
+                      if (rt != null) rt.sizeDelta = new UnityEngine.Vector2(2.6f, 0.8f);
+                  }
+                  else
+                  {
+                      existingMeta.gameObject.SetActive(true);
+                      metaTmp = existingMeta.GetComponent<TMPro.TextMeshPro>();
+                  }
+
+                  if (metaTmp != null)
+                  {
+                      var lines = new List<string>(3)
+                      {
+                          $"<#fb0>{GameCode.IntToGameName(listing.GameId)}</color>  <#e5e7eb>{FormatAge(listing.Age)}</color>",
+                          $"<#c084fc>{PlatformLabel(listing.Platform)}</color>",
+                      };
+                      if (server)
+                          lines.Add($"<#0fb>{listing.IPString}:{listing.Port}</color>");
+                      metaTmp.text = string.Join("\\n", lines);
+                  }
               }"""
           lobby, lobby_count = lobby_pattern.subn(lambda _m: lobby_new, lobby, count=1)
           if lobby_count != 1:
               raise SystemExit(f"Expected one DecorateLobbyRow method in LobbyBrowserPatches.cs, found {lobby_count}")
+
+          ensure_anchor = "LobbyBrowser.EnsureBigBrowser(__instance);"
+          if ensure_anchor not in lobby:
+              raise SystemExit("ExtendedLobbyBrowserStartPatch anchor not found")
+          lobby = lobby.replace(
+              ensure_anchor,
+              "LobbyBrowser.ActiveBrowser = __instance;\n        LobbyBrowser.NextAutoRefresh = UnityEngine.Time.unscaledTime + 2.5f;\n        " + ensure_anchor,
+              1,
+          )
           lobby_path.write_text(lobby, encoding="utf-8")
+
+          # 2b. Remove NocturneMenu / Nocturne branding strings from UI/watermarks
+          for cs in sorted(root.rglob("*.cs")):
+              src = cs.read_text(encoding="utf-8-sig")
+              orig = src
+              src = src.replace('"NocturneMenu"', '"Mod Menu"')
+              src = src.replace('"Nocturne Menu"', '"Mod Menu"')
+              src = src.replace('"Nocturne"', '"Mod Menu"')
+              src = src.replace('NocturneMenu ', 'Mod Menu ')
+              if src != orig:
+                  cs.write_text(src, encoding="utf-8")
 
           # 3. Fix Android soft keyboard in CustomText() (locate dynamically across pinned commit)
           custom_anchor = "    private string CustomText(Rect r, string text, string key, int max = 24, GUIStyle st = null, float pad = 10f)"
@@ -518,6 +596,8 @@ jobs:
 
               public void Update()
               {
+                  try { Nocturne.Patches.LobbyBrowser.TickAutoRefresh(); } catch (Exception) { }
+
                   if (Time.unscaledTime < _nextPoll)
                       return;
 
@@ -1136,26 +1216,26 @@ jobs:
 
                       TextView button = new TextView(activity);
                       button.setId(VIEW_ID);
-                      button.setText("NOCTURNE");
+                      button.setText("MOD");
                       button.setTextColor(Color.WHITE);
-                      button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+                      button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
                       button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
                       button.setGravity(Gravity.CENTER);
                       button.setAllCaps(false);
-                      int horizontal = dp(activity, 10);
-                      int vertical = dp(activity, 5);
+                      int horizontal = dp(activity, 7);
+                      int vertical = dp(activity, 3);
                       button.setPadding(horizontal, vertical, horizontal, vertical);
 
                       GradientDrawable background = new GradientDrawable();
                       background.setColor(0xEE24183A);
-                      background.setCornerRadius(dp(activity, 9));
+                      background.setCornerRadius(dp(activity, 12));
                       background.setStroke(dp(activity, 1), 0xFFB78CFF);
                       button.setBackground(background);
                       button.setElevation(dp(activity, 7));
                       button.setContentDescription("Open Nocturne menu");
 
-                      int width = dp(activity, 86);
-                      int height = dp(activity, 30);
+                      int width = dp(activity, 54);
+                      int height = dp(activity, 24);
                       SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
                       int screenW = decor.getWidth() > 0 ? decor.getWidth() : activity.getResources().getDisplayMetrics().widthPixels;
                       int screenH = decor.getHeight() > 0 ? decor.getHeight() : activity.getResources().getDisplayMetrics().heightPixels;
@@ -1330,8 +1410,8 @@ jobs:
 
           if b"NocturneAndroidOverlay" not in dex_data:
               raise SystemExit("Native Nocturne Android overlay is missing from compiled DEX")
-          if b"NOCTURNE" not in dex_data:
-              raise SystemExit("Native Nocturne menu button label is missing from compiled DEX")
+          if b"MOD" not in dex_data:
+              raise SystemExit("Native MOD menu button label is missing from compiled DEX")
           if b"Paste & Use Link" not in dex_data:
               raise SystemExit("Innersloth Paste & Use Link control is missing from compiled DEX")
           if b"LobbyGuardianAuthBridge" not in dex_data or b"setPendingUrl" not in dex_data:
