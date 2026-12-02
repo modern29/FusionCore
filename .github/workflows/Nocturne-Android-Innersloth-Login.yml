@@ -403,7 +403,7 @@ jobs:
 
                   row.capacity.text = (server ? "<size=65%>" : "<size=72%>") + string.Join("\\n", details) + "</size>";
               }"""
-          lobby, lobby_count = lobby_pattern.subn(lobby_new, lobby, count=1)
+          lobby, lobby_count = lobby_pattern.subn(lambda _m: lobby_new, lobby, count=1)
           if lobby_count != 1:
               raise SystemExit(f"Expected one DecorateLobbyRow method in LobbyBrowserPatches.cs, found {lobby_count}")
           lobby_path.write_text(lobby, encoding="utf-8")
