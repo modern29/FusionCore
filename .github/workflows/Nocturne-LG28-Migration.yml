@@ -37,134 +37,170 @@ jobs:
         shell: bash
         env:
           __LG28_STEP__: |
-                  - name: Install LobbyGuardian LG28 Google Merge login and one-use Android handoff
-                    shell: bash
-                    run: |
-                      set -euo pipefail
-                      python3 - <<'PYTHON'
-                      from pathlib import Path
-                      import base64
-                      import re
-                      import urllib.request
-                      import zlib
+            - name: Install LobbyGuardian LG28 Google Merge login and one-use Android handoff
+              shell: bash
+              run: |
+                set -euo pipefail
+                python3 - <<'PYTHON'
+                from pathlib import Path
+                import base64
+                import re
+                import urllib.request
+                import zlib
 
-                      url = "https://raw.githubusercontent.com/modern29/FusionCore/main/.github/workflows/LG28.yml"
-                      raw = urllib.request.urlopen(url, timeout=60).read().decode("utf-8")
+                url = "https://raw.githubusercontent.com/modern29/FusionCore/main/.github/workflows/LG28.yml"
+                raw = urllib.request.urlopen(url, timeout=60).read().decode("utf-8")
 
-                      def section(name):
-                          start = raw.find("      - name: " + name)
-                          if start < 0:
-                              raise SystemExit("LG28 step missing: " + name)
-                          end = raw.find("\n      - name:", start + 1)
-                          return raw[start:] if end < 0 else raw[start:end]
+                def section(name):
+                    start = raw.find("      - name: " + name)
+                    if start < 0:
+                        raise SystemExit("LG28 step missing: " + name)
+                    end = raw.find("\n      - name:", start + 1)
+                    return raw[start:] if end < 0 else raw[start:end]
 
-                      def payload(name):
-                          s = section(name)
-                          m = re.search(r"base64\.b64decode\(\s*'''(.*?)'''\s*\)", s, re.S)
-                          if not m:
-                              m = re.search(r"base64\.b64decode\(\s*'(.*?)'\s*\)", s, re.S)
-                          if not m:
-                              raise SystemExit("LG28 payload missing: " + name)
-                          return zlib.decompress(
-                              base64.b64decode(re.sub(r"\s+", "", m.group(1)))
-                          ).decode("utf-8")
+                def payload(name):
+                    s = section(name)
+                    m = re.search(r"base64\.b64decode\(\s*'''(.*?)'''\s*\)", s, re.S)
+                    if not m:
+                        m = re.search(r"base64\.b64decode\(\s*'(.*?)'\s*\)", s, re.S)
+                    if not m:
+                        raise SystemExit("LG28 payload missing: " + name)
+                    return zlib.decompress(
+                        base64.b64decode(re.sub(r"\s+", "", m.group(1)))
+                    ).decode("utf-8")
 
-                      login = payload("Add v2.6 Google Merge game-login bridge")
-                      bridge = payload("Add Android sign-in link in-memory handoff before launch")
+                login = payload("Add v2.6 Google Merge game-login bridge")
+                bridge = payload("Add Android sign-in link in-memory handoff before launch")
 
-                      if "class GoogleMergeLogin" not in login:
-                          raise SystemExit("Unexpected LG28 GoogleMergeLogin.cs")
-                      if "LOBBYGUARDIAN_PENDING_LOGIN" not in login:
-                          raise SystemExit("LG28 pending-login marker missing")
-                      if "EmptyJniArgumentArray" in login:
-                          raise SystemExit("Obsolete JNI bridge remains")
-                      if "class LobbyGuardianAuthBridge" not in bridge:
-                          raise SystemExit("LG28 Android bridge class missing")
-                      if "setPendingUrl" not in bridge:
-                          raise SystemExit("LG28 setPendingUrl method missing")
+                if "class GoogleMergeLogin" not in login:
+                    raise SystemExit("Unexpected LG28 GoogleMergeLogin.cs")
+                if "LOBBYGUARDIAN_PENDING_LOGIN" not in login:
+                    raise SystemExit("LG28 pending-login marker missing")
+                if "EmptyJniArgumentArray" in login:
+                    raise SystemExit("Obsolete JNI bridge remains")
+                if "class LobbyGuardianAuthBridge" not in bridge:
+                    raise SystemExit("LG28 Android bridge class missing")
+                if "setPendingUrl" not in bridge:
+                    raise SystemExit("LG28 setPendingUrl method missing")
 
-                      ns = re.search(r"\bnamespace\s+([A-Za-z_][\w.]*)", login)
-                      cls = re.search(r"\bclass\s+([A-Za-z_]\w*)\b", login)
-                      entries = re.findall(
-                          r"\bpublic\s+static\s+(?:[\w<>\[\].?]+)\s+([A-Za-z_]\w*)\s*\(",
-                          login
-                      )
+                ns = re.search(r"\bnamespace\s+([A-Za-z_][\w.]*)", login)
+                cls = re.search(r"\bclass\s+([A-Za-z_]\w*)\b", login)
+                entries = re.findall(
+                    r"\bpublic\s+static\s+(?:[\w<>\[\].?]+)\s+([A-Za-z_]\w*)\s*\(",
+                    login
+                )
 
-                      if not ns or not cls or not entries:
-                          raise SystemExit("Could not identify LG28 C# entrypoint")
+                if not ns or not cls or not entries:
+                    raise SystemExit("Could not identify LG28 C# entrypoint")
 
-                      entry = entries[0]
+                entry = entries[0]
 
-                      login = re.sub(
-                          r"\bnamespace\s+" + re.escape(ns.group(1)) + r"\b",
-                          "Nocturne.Core",
-                          login,
-                          count=1
-                      )
-                      login = re.sub(
-                          r"\b" + re.escape(cls.group(1)) + r"\b",
-                          "NocturneGoogleMergeLogin",
-                          login
-                      )
-                      login = login.replace("LobbyGuardianPlugin", "NocturnePlugin")
+                login = re.sub(
+                    r"\bnamespace\s+" + re.escape(ns.group(1)) + r"\b",
+                    "Nocturne.Core",
+                    login,
+                    count=1
+                )
+                login = re.sub(
+                    r"\b" + re.escape(cls.group(1)) + r"\b",
+                    "NocturneGoogleMergeLogin",
+                    login
+                )
+                login = login.replace("LobbyGuardianPlugin", "NocturnePlugin")
 
-                      root = Path("nocturne-src/src")
-                      login_path = root / "Core/NocturneGoogleMergeLogin.cs"
-                      bridge_path = Path(
-                          "fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java"
-                      )
+                root = Path("nocturne-src/src")
+                login_path = root / "Core/NocturneGoogleMergeLogin.cs"
+                bridge_path = Path(
+                    "fusionApp/src/main/java/dev/allofus/fusioncore/LobbyGuardianAuthBridge.java"
+                )
 
-                      login_path.parent.mkdir(parents=True, exist_ok=True)
-                      bridge_path.parent.mkdir(parents=True, exist_ok=True)
-                      login_path.write_text(login, encoding="utf-8")
-                      bridge_path.write_text(bridge, encoding="utf-8")
+                login_path.parent.mkdir(parents=True, exist_ok=True)
+                bridge_path.parent.mkdir(parents=True, exist_ok=True)
+                login_path.write_text(login, encoding="utf-8")
+                bridge_path.write_text(bridge, encoding="utf-8")
 
-                      runner = root / "Core/NocturneGoogleMergeLoginRunner.cs"
-                      runner.write_text(
-                          "using UnityEngine;\n"
-                          "namespace Nocturne.Core\n{\n"
-                          "    internal sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour\n"
-                          "    {\n"
-                          "        private void Update()\n        {\n"
-                          "            NocturneGoogleMergeLogin." + entry + "();\n"
-                          "        }\n"
-                          "    }\n}\n",
-                          encoding="utf-8"
-                      )
+                runner = root / "Core/NocturneGoogleMergeLoginRunner.cs"
+                runner.write_text(
+                    "using UnityEngine;\n"
+                    "namespace Nocturne.Core\n{\n"
+                    "    internal sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour\n"
+                    "    {\n"
+                    "        private void Update()\n        {\n"
+                    "            NocturneGoogleMergeLogin." + entry + "();\n"
+                    "        }\n"
+                    "    }\n}\n",
+                    encoding="utf-8"
+                )
 
-                      plugin_path = root / "Core/NocturnePlugin.cs"
-                      plugin = plugin_path.read_text(encoding="utf-8-sig")
-                      reg = "AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();"
+                plugin_path = root / "Core/NocturnePlugin.cs"
+                plugin = plugin_path.read_text(encoding="utf-8-sig")
+                reg = "AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();"
 
-                      if reg not in plugin:
-                          anchor = "        AddTracked<NocturneAndroidBridge>();"
-                          if plugin.count(anchor) != 1:
-                              raise SystemExit("Android bridge registration anchor missing or ambiguous")
-                          plugin = plugin.replace(anchor, anchor + "\n        " + reg, 1)
+                if reg not in plugin:
+                    anchor = "        AddTracked<NocturneAndroidBridge>();"
+                    if plugin.count(anchor) != 1:
+                        raise SystemExit("Android bridge registration anchor missing or ambiguous")
+                    plugin = plugin.replace(anchor, anchor + "\n        " + reg, 1)
 
-                      if plugin.count(reg) != 1:
-                          raise SystemExit("Login runner registration is not unique")
+                if plugin.count(reg) != 1:
+                    raise SystemExit("Login runner registration is not unique")
 
-                      plugin_path.write_text(plugin, encoding="utf-8")
+                plugin_path.write_text(plugin, encoding="utf-8")
 
-                      selector_path = Path(
-                          "fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java"
-                      )
-                      selector = selector_path.read_text(encoding="utf-8")
+                selector_path = Path(
+                    "fusionApp/src/main/java/dev/allofus/fusioncore/SelectorActivity.java"
+                )
+                selector = selector_path.read_text(encoding="utf-8")
 
-                      if "LobbyGuardianAuthBridge.setPendingUrl" not in selector:
-                          raise SystemExit("SelectorActivity Android handoff is missing")
-                      if "Paste & Use Link" not in selector:
-                          raise SystemExit("Existing Nocturne paste UI is missing")
+                if "LobbyGuardianAuthBridge.setPendingUrl" not in selector:
+                    raise SystemExit("SelectorActivity Android handoff is missing")
+                if "Paste & Use Link" not in selector:
+                    raise SystemExit("Existing Nocturne paste UI is missing")
 
-                      print("PASS: LG28 source installed")
-                      print("Entrypoint identified: " + entry)
-                      print("PASS: Android bridge installed")
-                      PYTHON
+                print("PASS: LG28 source installed")
+                print("Entrypoint identified: " + entry)
+                print("PASS: Android bridge installed")
+                PYTHON
 
         run: |
           set -euo pipefail
-          python3 -c 'from pathlib import Path; import os,textwrap; p=Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml"); s=p.read_text(encoding="utf-8"); a=s.find("      - name: Install Innersloth paste control and exact v3.3 one-use login handoff"); b=s.find("      - name: Add Android browser Share handoff for Innersloth sign-in",a+1); assert a>=0 and b>=0,"Original login step boundaries not found"; step=textwrap.indent(os.environ["__LG28_STEP__"].rstrip(),"      ")+"\n"; p.write_text(s[:a]+step+s[b:],encoding="utf-8"); print("PASS: Replaced old login step.")'
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import textwrap
+
+          target = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
+          if not target.is_file():
+              raise SystemExit("Target Nocturne login workflow is missing")
+
+          source = target.read_text(encoding="utf-8")
+
+          begin_marker = "      - name: Install Innersloth paste control and exact v3.3 one-use login handoff"
+          end_marker = "      - name: Add Android browser Share handoff for Innersloth sign-in"
+
+          begin = source.find(begin_marker)
+          end = source.find(end_marker, begin + 1)
+
+          if begin < 0 or end < 0:
+              raise SystemExit("Original login step boundaries not found")
+
+          replacement = textwrap.dedent(
+              os.environ["__LG28_STEP__"]
+          ).strip("\n")
+
+          replacement = textwrap.indent(replacement, "      ") + "\n"
+
+          updated = source[:begin] + replacement + source[end:]
+          target.write_text(updated, encoding="utf-8")
+
+          print("PASS: Replaced original login step.")
+
+          # Parse the generated workflow before continuing.
+          import yaml
+          yaml.safe_load(updated)
+          print("PASS: Generated login workflow parses as YAML.")
+          PY
 
       - name: Validate migrated login workflow
         shell: bash
@@ -184,7 +220,10 @@ jobs:
           if "Install LobbyGuardian LG28 Google Merge login and one-use Android handoff" not in s:
               raise SystemExit("New LG28 login step is missing")
 
-          yaml.safe_load(s)
+          data = yaml.safe_load(s)
+          if not isinstance(data, dict) or "jobs" not in data:
+              raise SystemExit("Generated workflow has an invalid structure")
+
           print("PASS: Migrated login workflow is valid YAML.")
           PY
 
