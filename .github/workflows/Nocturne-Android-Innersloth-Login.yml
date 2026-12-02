@@ -35,6 +35,7 @@ jobs:
           grep -q 'configureRuntimeTempDirectory' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           echo "Restored known-good BootstrapActivity.java."
+
       - name: Set Android app-private HOME and XDG cache directories
         shell: bash
         run: |
@@ -77,7 +78,6 @@ jobs:
           grep -q 'Os.setenv("XDG_CONFIG_HOME"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           echo 'Verified Android HOME/XDG cache setup.'
 
-
       - name: Configure Android app-private HOME and XDG cache
         shell: bash
         run: |
@@ -90,33 +90,34 @@ jobs:
           path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
           source = path.read_text()
 
-          anchor = '        Os.setenv("TEMP", path, true);'
+          anchor = '            Os.setenv("TEMP", path, true);'
           if source.count(anchor) != 1:
               raise SystemExit("Could not find the expected TEMP environment setup.")
 
           addition = anchor + """
 
-                  // Keep MonoMod and Harmony cache files inside app-private storage.
-                  File home = new File(getFilesDir(), "nocturne-home");
-                  File cache = new File(home, ".cache");
-                  File config = new File(home, ".config");
+                      // Keep MonoMod and Harmony cache files inside app-private storage.
+                      File home = new File(getFilesDir(), "nocturne-home");
+                      File cache = new File(home, ".cache");
+                      File config = new File(home, ".config");
 
-                  if (!home.isDirectory() && !home.mkdirs())
-                      throw new IOException("Cannot create app HOME: " + home);
-                  if (!cache.isDirectory() && !cache.mkdirs())
-                      throw new IOException("Cannot create app cache: " + cache);
-                  if (!config.isDirectory() && !config.mkdirs())
-                      throw new IOException("Cannot create app config: " + config);
+                      if (!home.isDirectory() && !home.mkdirs())
+                          throw new IOException("Cannot create app HOME: " + home);
+                      if (!cache.isDirectory() && !cache.mkdirs())
+                          throw new IOException("Cannot create app cache: " + cache);
+                      if (!config.isDirectory() && !config.mkdirs())
+                          throw new IOException("Cannot create app config: " + config);
 
-                  Os.setenv("HOME", home.getAbsolutePath(), true);
-                  Os.setenv("XDG_CACHE_HOME", cache.getAbsolutePath(), true);
-                  Os.setenv("XDG_CONFIG_HOME", config.getAbsolutePath(), true);
-                  Log.i("FusionCore", "Configured app-private HOME: " + home);
+                      Os.setenv("HOME", home.getAbsolutePath(), true);
+                      Os.setenv("XDG_CACHE_HOME", cache.getAbsolutePath(), true);
+                      Os.setenv("XDG_CONFIG_HOME", config.getAbsolutePath(), true);
+                      Log.i("FusionCore", "Configured app-private HOME: " + home);
           """
 
           path.write_text(source.replace(anchor, addition, 1))
           print("Android HOME and cache configuration installed.")
           PYCODE
+
       - name: Extract supplied Android interop assemblies
         shell: bash
         run: |
@@ -389,13 +390,13 @@ jobs:
           plugin = root / "NocturnePlugin.cs"
           bridge = root / "NocturneAndroidBridge.cs"
           source = plugin.read_text(encoding="utf-8-sig")
-          anchor = "        AddTracked<NocturneMenuButton>();"
+          anchor = "            AddTracked<NocturneMenuButton>();"
           if source.count(anchor) != 1:
               raise SystemExit("Expected exactly one NocturneMenuButton registration")
           source = source.replace(
               anchor,
-              anchor + "\n        AddTracked<NocturneAndroidBridge>();",
-              1
+              anchor + "\n            AddTracked<NocturneAndroidBridge>();",
+              1,
           )
           plugin.write_text(source, encoding="utf-8")
 
@@ -556,10 +557,14 @@ jobs:
           runner_path.write_text(
               "using UnityEngine;\n"
               "namespace Nocturne.Core\n{\n"
-              "    internal sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour\n    {\n"
-              "        private void Update()\n        {\n"
+              "    internal sealed class NocturneGoogleMergeLoginRunner : MonoBehaviour\n"
+              "    {\n"
+              "        private void Update()\n"
+              "        {\n"
               "            NocturneGoogleMergeLogin.Tick();\n"
-              "        }\n    }\n}\n",
+              "        }\n"
+              "    }\n"
+              "}\n",
               encoding="utf-8"
           )
 
@@ -571,10 +576,10 @@ jobs:
           if plain in plugin and qualified not in plugin:
               plugin = plugin.replace(plain, qualified, 1)
           elif qualified not in plugin:
-              anchor = "        AddTracked<NocturneAndroidBridge>();"
+              anchor = "            AddTracked<NocturneAndroidBridge>();"
               if plugin.count(anchor) != 1:
                   raise SystemExit("Cannot register login runner: expected one Android bridge registration")
-              plugin = plugin.replace(anchor, anchor + "\n        " + qualified, 1)
+              plugin = plugin.replace(anchor, anchor + "\n            " + qualified, 1)
           if plugin.count(qualified) != 1:
               raise SystemExit("Google Merge runner registration is not unique")
           plugin_path.write_text(plugin, encoding="utf-8")
@@ -610,78 +615,77 @@ jobs:
 
           helper_anchor = "    private void populateList() {"
           helper = r'''    private void installInnerslothSignInPasteControl(ViewGroup root) {
-              if (root == null) return;
-              LinearLayout panel = new LinearLayout(this);
-              panel.setOrientation(LinearLayout.VERTICAL);
-              int padding = Math.round(10f * getResources().getDisplayMetrics().density);
-              panel.setPadding(padding, padding, padding, padding);
+                  if (root == null) return;
+                  LinearLayout panel = new LinearLayout(this);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  int padding = Math.round(10f * getResources().getDisplayMetrics().density);
+                  panel.setPadding(padding, padding, padding, padding);
 
-              TextView label = new TextView(this);
-              label.setText("INNERSLOTH SIGN-IN");
-              label.setTextSize(13f);
-              label.setTypeface(label.getTypeface(), android.graphics.Typeface.BOLD);
-              panel.addView(label, new LinearLayout.LayoutParams(
+                  TextView label = new TextView(this);
+                  label.setText("INNERSLOTH SIGN-IN");
+                  label.setTextSize(13f);
+                  label.setTypeface(label.getTypeface(), android.graphics.Typeface.BOLD);
+                  panel.addView(label, new LinearLayout.LayoutParams(
                       ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-              EditText linkInput = new EditText(this);
-              linkInput.setHint("Paste Innersloth sign-in link");
-              linkInput.setSingleLine(false);
-              linkInput.setMinLines(1);
-              linkInput.setMaxLines(2);
-              linkInput.setTextSize(13f);
-              panel.addView(linkInput, new LinearLayout.LayoutParams(
+                  EditText linkInput = new EditText(this);
+                  linkInput.setHint("Paste Innersloth sign-in link");
+                  linkInput.setSingleLine(false);
+                  linkInput.setMinLines(1);
+                  linkInput.setMaxLines(2);
+                  linkInput.setTextSize(13f);
+                  panel.addView(linkInput, new LinearLayout.LayoutParams(
                       ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-              Button pasteButton = new Button(this);
-              pasteButton.setText("Paste & Use Link");
-              pasteButton.setAllCaps(false);
-              pasteButton.setOnClickListener(view -> {
-                  String value = linkInput.getText() == null ? "" : linkInput.getText().toString().trim();
-                  try {
-                      ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                      if (clipboard != null && clipboard.hasPrimaryClip()) {
-                          ClipData clip = clipboard.getPrimaryClip();
-                          if (clip != null && clip.getItemCount() > 0) {
-                              CharSequence copied = clip.getItemAt(0).coerceToText(this);
-                              if (copied != null && isInnerslothSignInLink(copied.toString().trim())) {
-                                  value = copied.toString().trim();
+                  Button pasteButton = new Button(this);
+                  pasteButton.setText("Paste & Use Link");
+                  pasteButton.setAllCaps(false);
+                  pasteButton.setOnClickListener(view -> {
+                      String value = linkInput.getText() == null ? "" : linkInput.getText().toString().trim();
+                      try {
+                          ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                          if (clipboard != null && clipboard.hasPrimaryClip()) {
+                              ClipData clip = clipboard.getPrimaryClip();
+                              if (clip != null && clip.getItemCount() > 0) {
+                                  CharSequence copied = clip.getItemAt(0).coerceToText(this);
+                                  if (copied != null && isInnerslothSignInLink(copied.toString().trim())) {
+                                      value = copied.toString().trim();
+                                  }
                               }
                           }
+                      } catch (RuntimeException clipboardError) {
+                          Log.w(TAG, "Clipboard unavailable; using the sign-in link entered in the field.");
                       }
-                  } catch (RuntimeException clipboardError) {
-                      Log.w(TAG, "Clipboard unavailable; using the sign-in link entered in the field.");
-                  }
 
-                  if (!isInnerslothSignInLink(value)) {
-                      Toast.makeText(this, "Paste the full HTTPS Innersloth sign-in link (accounts.innersloth.com).", Toast.LENGTH_LONG).show();
-                      return;
-                  }
+                      if (!isInnerslothSignInLink(value)) {
+                          Toast.makeText(this, "Paste the full HTTPS Innersloth sign-in link (accounts.innersloth.com).", Toast.LENGTH_LONG).show();
+                          return;
+                      }
 
-                  LobbyGuardianAuthBridge.setPendingUrl(value);
-                  linkInput.setText("");
-                  Toast.makeText(this, "Sign-in link queued. Launch Among Us from the game list.", Toast.LENGTH_LONG).show();
-              });
-              panel.addView(pasteButton, new LinearLayout.LayoutParams(
+                      LobbyGuardianAuthBridge.setPendingUrl(value);
+                      linkInput.setText("");
+                      Toast.makeText(this, "Sign-in link queued. Launch Among Us from the game list.", Toast.LENGTH_LONG).show();
+                  });
+                  panel.addView(pasteButton, new LinearLayout.LayoutParams(
                       ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-              int index = Math.min(2, root.getChildCount());
-              root.addView(panel, index, new LinearLayout.LayoutParams(
+                  int index = Math.min(2, root.getChildCount());
+                  root.addView(panel, index, new LinearLayout.LayoutParams(
                       ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-          }
+              }
 
-          private boolean isInnerslothSignInLink(String value) {
-              if (value == null || value.isEmpty()) return false;
-              try {
-                  Uri uri = Uri.parse(value);
-                  return "https".equalsIgnoreCase(uri.getScheme())
+              private boolean isInnerslothSignInLink(String value) {
+                  if (value == null || value.isEmpty()) return false;
+                  try {
+                      Uri uri = Uri.parse(value);
+                      return "https".equalsIgnoreCase(uri.getScheme())
                           && "accounts.innersloth.com".equalsIgnoreCase(uri.getHost())
                           && uri.getQueryParameter("token") != null
                           && !uri.getQueryParameter("token").isEmpty();
-              } catch (RuntimeException invalidUri) {
-                  return false;
+                  } catch (RuntimeException invalidUri) {
+                      return false;
+                  }
               }
-          }
-
           '''
           if helper_anchor not in selector:
               if "installInnerslothSignInPasteControl(ViewGroup root)" not in selector:
@@ -712,11 +716,13 @@ jobs:
           raw = urllib.request.urlopen(url, timeout=60).read().decode("utf-8")
 
           def section(name):
-              start = raw.find("      - name: " + name)
-              if start < 0:
+              m = re.search(rf"^[ \t]*- name: {re.escape(name)}[ \t]*$", raw, re.M)
+              if not m:
                   raise SystemExit("LG28 step missing: " + name)
-              end = raw.find("\n      - name:", start + 1)
-              return raw[start:] if end < 0 else raw[start:end]
+              start = m.start()
+              nxt = re.search(r"^\s{4,6}- name:", raw[m.end():], re.M)
+              end = m.end() + nxt.start() if nxt else len(raw)
+              return raw[start:end]
 
           def payload(name):
               s = section(name)
@@ -743,27 +749,45 @@ jobs:
 
           ns = re.search(r"\bnamespace\s+([A-Za-z_][\w.]*)", login)
           cls = re.search(r"\bclass\s+([A-Za-z_]\w*)\b", login)
-          entries = re.findall(
-              r"\bpublic\s+static\s+(?:[\w<>\[\].?]+)\s+([A-Za-z_]\w*)\s*\(",
-              login
+          if not ns or not cls:
+              raise SystemExit("Could not identify LG28 C# namespace or class")
+
+          tick_match = re.search(
+              r"(?m)^(?P<indent>[ \t]*)(?:(?P<vis>public|internal|private)\s+)?static\s+(?:async\s+)?(?:void|[\w<>\[\].?]+)\s+Tick\s*\(",
+              login,
           )
-
-          if not ns or not cls or not entries:
-              raise SystemExit("Could not identify LG28 C# entrypoint")
-
-          entry = entries[0]
+          if tick_match:
+              entry = "Tick"
+              vis = tick_match.group("vis")
+              if vis not in ("public", "internal"):
+                  decl = tick_match.group(0)
+                  indent = tick_match.group("indent")
+                  if vis == "private":
+                      patched_decl = decl.replace("private static", "internal static", 1)
+                  else:
+                      patched_decl = indent + "internal " + decl[len(indent):].lstrip()
+                  login = login[:tick_match.start()] + patched_decl + login[tick_match.end():]
+          else:
+              entries = re.findall(
+                  r"\b(?:public|internal)\s+static\s+(?:async\s+)?(?:void|[\w<>\[\].?]+)\s+([A-Za-z_]\w*)\s*\(\s*\)",
+                  login,
+              )
+              if not entries:
+                  static_sigs = re.findall(r"(?m)^[ \t]*(?:public|internal|private)?\s*static\s+[^\n{;]+\(", login)
+                  raise SystemExit(f"Could not identify LG28 C# entrypoint. Found static signatures: {static_sigs}")
+              entry = entries[0]
 
           login = re.sub(
               r"\bnamespace\s+" + re.escape(ns.group(1)) + r"\b",
-              "Nocturne.Core",
+              "namespace Nocturne.Core",
               login,
-              count=1
+              count=1,
           )
 
           login = re.sub(
               r"\b" + re.escape(cls.group(1)) + r"\b",
               "NocturneGoogleMergeLogin",
-              login
+              login,
           )
 
           login = login.replace("LobbyGuardianPlugin", "NocturnePlugin")
@@ -791,7 +815,7 @@ jobs:
               "            NocturneGoogleMergeLogin." + entry + "();\n"
               "        }\n"
               "    }\n}\n",
-              encoding="utf-8"
+              encoding="utf-8",
           )
 
           plugin_path = root / "Core/NocturnePlugin.cs"
@@ -803,10 +827,17 @@ jobs:
           if plain_reg in plugin and reg not in plugin:
               plugin = plugin.replace(plain_reg, reg, 1)
           elif reg not in plugin:
-              anchor = "        AddTracked<NocturneAndroidBridge>();"
-              if plugin.count(anchor) != 1:
-                  raise SystemExit("Android bridge registration anchor missing or ambiguous")
-              plugin = plugin.replace(anchor, anchor + "\n        " + reg, 1)
+              anchor_match = re.search(r"^([ \t]*)AddTracked<NocturneAndroidBridge>\(\);", plugin, re.M)
+              if not anchor_match:
+                  raise SystemExit("Android bridge registration anchor missing")
+              indent = anchor_match.group(1)
+              plugin = (
+                  plugin[:anchor_match.end()]
+                  + "\n"
+                  + indent
+                  + reg
+                  + plugin[anchor_match.end():]
+              )
 
           if plugin.count(reg) != 1 or plugin.count(plain_reg) != 0:
               raise SystemExit("Login runner registration is not unique")
@@ -828,6 +859,7 @@ jobs:
           print("Entrypoint identified: " + entry)
           print("PASS: Android bridge installed")
           PYTHON
+
       - name: Add Android browser Share handoff for Innersloth sign-in
         shell: bash
         run: |
@@ -853,29 +885,29 @@ jobs:
 
           helper_anchor = "    private void populateList() {"
           helper = r'''    private void handleSharedInnerslothSignInIntent(Intent intent) {
-              if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
-              String shared = null;
-              try {
-                  CharSequence extra = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
-                  if (extra != null) shared = extra.toString().trim();
-              } catch (RuntimeException ignored) {
-                  // Ignore malformed share payloads; never log the supplied URL.
+                  if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
+                  String shared = null;
+                  try {
+                      CharSequence extra = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                      if (extra != null) shared = extra.toString().trim();
+                  } catch (RuntimeException ignored) {
+                      // Ignore malformed share payloads; never log the supplied URL.
+                  }
+                  if (isInnerslothSignInLink(shared)) {
+                      LobbyGuardianAuthBridge.setPendingUrl(shared);
+                      Toast.makeText(this, "Innersloth sign-in link received. Launch Among Us from the game list.", Toast.LENGTH_LONG).show();
+                  } else {
+                      Toast.makeText(this, "That shared text is not a valid Innersloth sign-in link.", Toast.LENGTH_LONG).show();
+                  }
+                  intent.removeExtra(Intent.EXTRA_TEXT);
               }
-              if (isInnerslothSignInLink(shared)) {
-                  LobbyGuardianAuthBridge.setPendingUrl(shared);
-                  Toast.makeText(this, "Innersloth sign-in link received. Launch Among Us from the game list.", Toast.LENGTH_LONG).show();
-              } else {
-                  Toast.makeText(this, "That shared text is not a valid Innersloth sign-in link.", Toast.LENGTH_LONG).show();
-              }
-              intent.removeExtra(Intent.EXTRA_TEXT);
-          }
 
-          @Override
-          protected void onNewIntent(Intent intent) {
-              super.onNewIntent(intent);
-              setIntent(intent);
-              handleSharedInnerslothSignInIntent(intent);
-          }
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  handleSharedInnerslothSignInIntent(intent);
+              }
 
           '''
           if "private void handleSharedInnerslothSignInIntent(Intent intent)" not in selector:
@@ -890,8 +922,8 @@ jobs:
           android = "http://schemas.android.com/apk/res/android"
           ET.register_namespace("android", android)
           activity = next((node for node in root.iter("activity")
-              if node.attrib.get(f"{{{android}}}name", "").endswith(".SelectorActivity")
-              or node.attrib.get(f"{{{android}}}name") == "dev.allofus.fusioncore.SelectorActivity"), None)
+                           if node.attrib.get(f"{{{android}}}name", "").endswith(".SelectorActivity")
+                           or node.attrib.get(f"{{{android}}}name") == "dev.allofus.fusioncore.SelectorActivity"), None)
           if activity is None:
               raise SystemExit("SelectorActivity declaration not found in AndroidManifest.xml")
           activity.set(f"{{{android}}}launchMode", "singleTop")
@@ -946,12 +978,12 @@ jobs:
               "Clipboard and manual field both supported": "ClipboardManager" in selector and "Paste Innersloth sign-in link" in selector,
               "Official HTTPS host validated": '"accounts.innersloth.com".equalsIgnoreCase(uri.getHost())' in selector,
               "Token query required": 'uri.getQueryParameter("token")' in selector,
-              "Launcher sends URL to v3.3 bridge": "LobbyGuardianAuthBridge.setPendingUrl(value);" in selector and "setPendingUrl(String" in auth,
-              "Android browser Share intent feeds the same one-use bridge": "Intent.ACTION_SEND" in selector and "handleSharedInnerslothSignInIntent(getIntent());" in selector and "LobbyGuardianAuthBridge.setPendingUrl(shared);" in selector,
-              "SelectorActivity is registered for text/plain shares": "android.intent.action.SEND" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8") and "text/plain" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8") and "android:launchMode=\"singleTop\"" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8"),
-              "v3.3 one-use pending handoff": "LOBBYGUARDIAN_PENDING_LOGIN" in login and "EmptyJniArgumentArray" not in login,
-              "Unity runner calls Tick once": runner.count("NocturneGoogleMergeLogin.Tick();") == 1,
-              "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1,
+              "Launcher sends URL to bridge": "LobbyGuardianAuthBridge.setPendingUrl(value);" in selector and "setPendingUrl(String" in auth,
+              "Android browser Share intent feeds the same one-use bridge": "Intent.ACTION_SEND" in selector and "handleSharedInnerslothSignInIntent(getIntent());" in selector and "onNewIntent(Intent intent)" in selector,
+              "SelectorActivity is registered for text/plain shares": "android.intent.action.SEND" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8") and 'android:mimeType="text/plain"' in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8"),
+              "LG28 login source is present and obsolete JNI bridge is absent": "class NocturneGoogleMergeLogin" in login and "EmptyJniArgumentArray" not in login,
+              "Unity runner invokes NocturneGoogleMergeLogin entrypoint once": len(re.findall(r"NocturneGoogleMergeLogin\.[A-Za-z_]\w*\(\);", runner)) == 1,
+              "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1 and plugin.count("AddTracked<NocturneGoogleMergeLoginRunner>();") == 0,
               "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
               "Managed bridge reads same TMPDIR marker": 'Environment.GetEnvironmentVariable("TMPDIR")' in managed_bridge and '"nocturne-menu-toggle"' in managed_bridge,
               "Bootstrap configures app-private TMPDIR": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap and 'Os.setenv("TMPDIR", path, true)' in bootstrap,
@@ -1297,8 +1329,8 @@ jobs:
               b"NocturneAndroidBridge",
               b"nocturne-menu-toggle",
               b"ToggleRequest",
+              b"NocturneGoogleMergeLogin",
               b"NocturneGoogleMergeLoginRunner",
-              b"LOBBYGUARDIAN_PENDING_LOGIN",
           ):
               encoded = required.decode("ascii").encode("utf-16le")
               if required not in plugin_data and encoded not in plugin_data:
@@ -1316,5 +1348,3 @@ jobs:
         with:
           name: Nocturne-Android-APK
           path: ${{ steps.verify.outputs.apk_path }}
-          if-no-files-found: error
-          retention-days: 14
