@@ -408,12 +408,15 @@ jobs:
               raise SystemExit(f"Expected one DecorateLobbyRow method in LobbyBrowserPatches.cs, found {lobby_count}")
           lobby_path.write_text(lobby, encoding="utf-8")
 
-          # 3. Fix Android soft keyboard in NocturneMenu.Widgets.cs CustomText()
-          widgets_path = root / "Menu/NocturneMenu.Widgets.cs"
-          widgets = widgets_path.read_text(encoding="utf-8-sig")
+          # 3. Fix Android soft keyboard in CustomText() (locate dynamically across pinned commit)
           custom_anchor = "    private string CustomText(Rect r, string text, string key, int max = 24, GUIStyle st = null, float pad = 10f)"
-          if custom_anchor not in widgets:
-              raise SystemExit("CustomText method not found in NocturneMenu.Widgets.cs")
+          widgets_path = next(
+              (c for c in sorted(root.rglob("*.cs")) if custom_anchor in c.read_text(encoding="utf-8-sig")),
+              None,
+          )
+          if widgets_path is None:
+              raise SystemExit("CustomText method not found anywhere under nocturne-src/src")
+          widgets = widgets_path.read_text(encoding="utf-8-sig")
 
           widgets = widgets.replace(
               custom_anchor,
