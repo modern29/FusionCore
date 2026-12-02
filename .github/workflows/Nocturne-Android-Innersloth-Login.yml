@@ -475,14 +475,15 @@ jobs:
           )
           lobby_path.write_text(lobby, encoding="utf-8")
 
-          # 2b. Remove NocturneMenu / Nocturne branding strings from UI/watermarks
+          # 2b. Remove NocturneMenu / Nocturne branding strings from UI/watermarks (quoted literals only)
           for cs in sorted(root.rglob("*.cs")):
               src = cs.read_text(encoding="utf-8-sig")
               orig = src
               src = src.replace('"NocturneMenu"', '"Mod Menu"')
               src = src.replace('"Nocturne Menu"', '"Mod Menu"')
               src = src.replace('"Nocturne"', '"Mod Menu"')
-              src = src.replace('NocturneMenu ', 'Mod Menu ')
+              src = src.replace('"NocturneMenu ', '"Mod Menu ')
+              src = src.replace('"Nocturne ', '"Mod Menu ')
               if src != orig:
                   cs.write_text(src, encoding="utf-8")
 
