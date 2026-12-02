@@ -2,127 +2,110 @@ name: Nocturne Android Login Cache Fix
 
 on:
   workflow_dispatch:
-    inputs:
-      game_libs_version:
-        description: "BepInEx version used by the Android runtime"
-        required: true
-        default: "6.0.0-be.788"
-        type: string
 
 permissions:
-  contents: write
-  actions: write
-
-concurrency:
-  group: nocturne-login-cache-fix-${{ github.ref }}
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  patch-and-build:
+  patch:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+
     steps:
       - name: Checkout FusionCore
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
-          fetch-depth: 0
+          token: ${{ secrets.GH_PAT }}
 
-      - name: Add the app-private HOME and XDG cache fix to the Nocturne build
+      - name: Fix Android HOME and cache directories
         shell: bash
         run: |
           set -euo pipefail
+
+          FILE=".github/workflows/Nocturne-Android-Innersloth-Login.yml"
+          test -f "$FILE"
+
           python3 - <<'PY'
           from pathlib import Path
 
-          workflow = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
-          if not workflow.is_file():
-              raise SystemExit(f"Missing build workflow: {workflow}")
+          path = Path(".github/workflows/Nocturne-Android-Innersloth-Login.yml")
+          source = path.read_text()
 
-          source = workflow.read_text(encoding="utf-8")
-          step_name = "Apply app-private Android HOME and XDG cache directories"
-          if step_name in source:
-              print("The HOME/XDG cache fix is already present.")
+          marker = "      - name: Configure Android app-private HOME and XDG cache"
+          if marker in source:
+              print("Cache fix is already installed.")
               raise SystemExit(0)
 
-          anchor = '          echo "Restored known-good BootstrapActivity.java."\n'
-          if source.count(anchor) != 1:
-              raise SystemExit("Could not find the exact BootstrapActivity restore-step anchor; no files changed.")
+          anchor = '''          echo "Restored known-good BootstrapActivity.java."
+      '''
 
-          step_lines = [
-              "      - name: Apply app-private Android HOME and XDG cache directories",
-              "        shell: bash",
-              "        run: |",
-              "          set -euo pipefail",
-              "          python3 - <<'PY'",
-              "          from pathlib import Path",
-              "",
-              "          path = Path(\"fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java\")",
-              "          source = path.read_text(encoding=\"utf-8\")",
-              "          anchor = '            Os.setenv(\"TEMP\", path, true);\\n'",
-              "          if source.count(anchor) != 1:",
-              "              raise SystemExit(\"Expected exactly one TEMP environment setup in configureRuntimeTempDirectory().\")",
-              "",
-              "          replacement = anchor + (",
-              "              '\\n'",
-              "              '            // MonoMod AndroidSystem must not resolve its cache to /data/.cache.\\n'",
-              "              '            // HOME and XDG paths are app-private and set before the managed runtime starts.\\n'",
-              "              '            File homeDir = new File(getFilesDir(), \"nocturne-home\");\\n'",
-              "              '            File cacheHome = new File(homeDir, \".cache\");\\n'",
-              "              '            File configHome = new File(homeDir, \".config\");\\n'",
-              "              '            if (!cacheHome.isDirectory() && !cacheHome.mkdirs()) {\\n'",
-              "              '                throw new IOException(\"Could not create app-private cache home: \" + cacheHome);\\n'",
-              "              '            }\\n'",
-              "              '            if (!configHome.isDirectory() && !configHome.mkdirs()) {\\n'",
-              "              '                throw new IOException(\"Could not create app-private config home: \" + configHome);\\n'",
-              "              '            }\\n'",
-              "              '            Os.setenv(\"HOME\", homeDir.getAbsolutePath(), true);\\n'",
-              "              '            Os.setenv(\"XDG_CACHE_HOME\", cacheHome.getAbsolutePath(), true);\\n'",
-              "              '            Os.setenv(\"XDG_CONFIG_HOME\", configHome.getAbsolutePath(), true);\\n'",
-              "              '            Log.i(TAG, \"Configured app-private HOME/XDG cache directories before managed runtime startup.\");\\n'",
-              "          )",
-              "          source = source.replace(anchor, replacement, 1)",
-              "          if 'Os.setenv(\"HOME\"' not in source or 'Os.setenv(\"XDG_CACHE_HOME\"' not in source:",
-              "              raise SystemExit(\"HOME/XDG environment setup did not verify.\")",
-              "          path.write_text(source, encoding=\"utf-8\")",
-              "          print(\"Patched BootstrapActivity with app-private HOME, .cache, and .config paths.\")",
-              "          PY",
-              "          grep -q 'Os.setenv(\"HOME\"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java",
-              "          grep -q 'Os.setenv(\"XDG_CACHE_HOME\"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java",
-              "          grep -q 'Os.setenv(\"XDG_CONFIG_HOME\"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java",
-              "          echo \"Verified HOME/XDG cache fix.\"",
-              ""
-          ]
-          step = "\n".join(step_lines)
-          source = source.replace(anchor, anchor + step, 1)
-          workflow.write_text(source, encoding="utf-8")
-          print("Inserted the app-private HOME/XDG patch into the existing Nocturne build workflow.")
+          addition = '''          echo "Restored known-good BootstrapActivity.java."
+
+      - name: Configure Android app-private HOME and XDG cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
+          source = path.read_text()
+
+          anchor = '        Os.setenv("TEMP", path, true);'
+          if source.count(anchor) != 1:
+              raise SystemExit("Could not find the expected TEMP environment setup.")
+
+          addition = anchor + """
+
+                  // Give MonoMod and Harmony an app-private HOME and XDG cache.
+                  File home = new File(getFilesDir(), "nocturne-home");
+                  File cache = new File(home, ".cache");
+                  File config = new File(home, ".config");
+
+                  if (!home.isDirectory() && !home.mkdirs())
+                      throw new IOException("Cannot create app-private HOME: " + home);
+                  if (!cache.isDirectory() && !cache.mkdirs())
+                      throw new IOException("Cannot create app-private cache: " + cache);
+                  if (!config.isDirectory() && !config.mkdirs())
+                      throw new IOException("Cannot create app-private config: " + config);
+
+                  Os.setenv("HOME", home.getAbsolutePath(), true);
+                  Os.setenv("XDG_CACHE_HOME", cache.getAbsolutePath(), true);
+                  Os.setenv("XDG_CONFIG_HOME", config.getAbsolutePath(), true);
+                  Log.i("FusionCore", "Configured app-private HOME and XDG cache: " + home);
+          """
+
+          path.write_text(source.replace(anchor, addition, 1))
+          print("Installed app-private HOME and cache configuration.")
+          PY
+          '''
+
+          if anchor not in source:
+              raise SystemExit("Could not find the BootstrapActivity restore step.")
+
+          path.write_text(source.replace(anchor, addition, 1))
+          print("Inserted Android cache fix.")
           PY
 
-      - name: Commit the build-workflow fix
+      - name: Commit workflow fix
         shell: bash
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .github/workflows/Nocturne-Android-Innersloth-Login.yml
           if git diff --cached --quiet; then
-            echo "No workflow change to commit."
+            echo "No changes to commit."
           else
-            git commit -m "Fix Android Nocturne login cache directory permissions"
-            git push origin "HEAD:${DEFAULT_BRANCH}"
+            git commit -m "Fix Nocturne Android HOME and cache directories"
+            git push
           fi
 
-      - name: Dispatch the corrected Nocturne APK build
+      - name: Start Nocturne APK build
         env:
-          GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          GAME_LIBS_VERSION: ${{ inputs.game_libs_version }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
-          set -euo pipefail
           gh workflow run Nocturne-Android-Innersloth-Login.yml \
-            --ref "$DEFAULT_BRANCH" \
-            -f "game_libs_version=${GAME_LIBS_VERSION}"
-          echo "Dispatched the Nocturne APK build with the app-private HOME/XDG cache fix."
+            --ref main \
+            -f game_libs_version=6.0.0-be.788
