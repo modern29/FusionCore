@@ -1174,17 +1174,28 @@ jobs:
           dummy_helpers = """
               internal static int ActiveCount => _bots.Count;
 
+              private static List<PlayerControl> ActiveDummyPlayers()
+              {
+                  var list = new List<PlayerControl>();
+                  if (PlayerControl.AllPlayerControls == null) return list;
+                  foreach (var pc in PlayerControl.AllPlayerControls)
+                  {
+                      if (pc != null && _bots.ContainsKey(pc.PlayerId))
+                          list.Add(pc);
+                  }
+                  return list;
+              }
+
               internal static void TeleportSelectedToHost()
               {
-                  var list = new List<PlayerControl>(_bots.Values);
-                  NocturneDummyControl.TeleportToHost(list);
+                  NocturneDummyControl.TeleportToHost(ActiveDummyPlayers());
               }
 
               internal static string RenameSelected(string newName)
               {
                   string clean = (newName ?? string.Empty).Trim();
                   if (clean.Length == 0) return "Enter a name first";
-                  var list = NocturneDummyControl.SelectTargets(new List<PlayerControl>(_bots.Values));
+                  var list = NocturneDummyControl.SelectTargets(ActiveDummyPlayers());
                   if (list.Count == 0) return "No dummies spawned";
                   for (int i = 0; i < list.Count; i++)
                   {
@@ -1199,7 +1210,7 @@ jobs:
               {
                   string msg = (message ?? string.Empty).Trim();
                   if (msg.Length == 0) return "Enter a chat message first";
-                  var list = NocturneDummyControl.SelectTargets(new List<PlayerControl>(_bots.Values));
+                  var list = NocturneDummyControl.SelectTargets(ActiveDummyPlayers());
                   if (list.Count == 0) return "No dummies spawned";
                   int sent = 0;
                   for (int i = 0; i < list.Count; i++)
