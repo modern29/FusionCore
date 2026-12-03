@@ -405,7 +405,7 @@ jobs:
                       return;
                   if (UnityEngine.Time.unscaledTime < NextAutoRefresh)
                       return;
-                  NextAutoRefresh = UnityEngine.Time.unscaledTime + 2.5f;
+                  NextAutoRefresh = UnityEngine.Time.unscaledTime + 4.0f;
                   try
                   {
                       ActiveBrowser.RefreshList();
@@ -468,7 +468,7 @@ jobs:
               raise SystemExit("ExtendedLobbyBrowserStartPatch anchor not found")
           lobby = lobby.replace(
               ensure_anchor,
-              "LobbyBrowser.ActiveBrowser = __instance;\n        LobbyBrowser.NextAutoRefresh = UnityEngine.Time.unscaledTime + 2.5f;",
+              "LobbyBrowser.ActiveBrowser = __instance;\n        LobbyBrowser.NextAutoRefresh = UnityEngine.Time.unscaledTime + 4.0f;",
               1,
           )
           lobby_path.write_text(lobby, encoding="utf-8")
@@ -558,6 +558,260 @@ jobs:
               raise SystemExit("Expected CustomText focus block not found in NocturneMenu.Widgets.cs")
           widgets = widgets.replace(focus_old, focus_new, 1)
           widgets_path.write_text(widgets, encoding="utf-8")
+
+          # 4. Replace NocturneLobbyClones with LobbyGuardian shared clones (private online host pregame)
+          clones_path = root / "Lobby/NocturneLobbyClones.cs"
+          if not clones_path.is_file():
+              clones_path = next((c for c in sorted(root.rglob("*.cs")) if "class NocturneLobbyClones" in c.read_text(encoding="utf-8-sig")), None)
+          if clones_path is None:
+              raise SystemExit("NocturneLobbyClones.cs not found")
+
+          clones_cs = r'''using System;
+          using System.Collections.Generic;
+          using System.Linq;
+          using System.Reflection;
+          using HarmonyLib;
+          using InnerNet;
+          using UnityEngine;
+
+          namespace Nocturne;
+
+          public sealed class NocturneLobbyClones : MonoBehaviour
+          {
+              internal static NocturneLobbyClones Instance;
+
+              private const BindingFlags F = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+              private static readonly List<PlayerControl> _shared = new();
+              private static readonly Queue<Vector3> _sharedPositions = new();
+              private static int _sharedRoom;
+              private static float _sharedNext;
+
+              public void Awake()
+              {
+                  Instance = this;
+              }
+
+              public void Update()
+              {
+                  TickShared();
+              }
+
+              public void LateUpdate()
+              {
+              }
+
+              public void OnDestroy()
+              {
+                  SharedClear(false);
+                  if (Instance == this)
+                      Instance = null;
+              }
+
+              internal static float FormScale()
+              {
+                  return Ui.Clamp(NocturneConfig.CloneFormationScale.Value, 0.3f, 3f);
+              }
+
+              internal static Vector3 FormationPos(int idx, int i, int total, Vector3 c)
+              {
+                  if (total <= 0) total = 1;
+                  float scale = FormScale();
+                  double t = 2.0 * Math.PI * i / total;
+                  if (idx == 1) // Heart
+                  {
+                      float x = (float)(2.0 * Math.Pow(Math.Sin(t), 3) * 0.75 * scale);
+                      float y = (float)((13.0 * Math.Cos(t) - 5.0 * Math.Cos(2.0 * t) - 2.0 * Math.Cos(3.0 * t) - Math.Cos(4.0 * t)) / 9.0 * 0.75 * scale);
+                      return new Vector3(c.x + x, c.y + y, c.z);
+                  }
+                  float radius = 1.8f * scale;
+                  return new Vector3(c.x + radius * (float)Math.Cos(t), c.y + radius * (float)Math.Sin(t), c.z);
+              }
+
+              internal void BuildFormation(int idx)
+              {
+                  if (!SharedAllowed())
+                  {
+                      NocturnePlugin.Logger?.LogWarning("Shared clones require being the host of an online pregame lobby.");
+                      return;
+                  }
+                  var me = PlayerControl.LocalPlayer;
+                  if (me == null) return;
+                  SharedClear(true);
+                  int count = Math.Clamp(NocturneConfig.LobbyCloneSpawnCount.Value, 2, 20);
+                  Vector3 center = me.transform.position;
+                  _sharedRoom = SharedRoom();
+                  for (int i = 0; i < count; i++)
+                      _sharedPositions.Enqueue(FormationPos(idx, i, count, center));
+                  _sharedNext = Time.unscaledTime;
+              }
+
+              internal void BuildSelf()
+              {
+                  BuildFormation(0);
+              }
+
+              internal void BuildText(string text)
+              {
+                  BuildFormation(NocturneConfig.CloneFormation.Value);
+              }
+
+              internal void ClearAll()
+              {
+                  var client = AmongUsClient.Instance;
+                  bool canSend = client != null && client.AmHost && SharedRoom() == _sharedRoom;
+                  SharedClear(canSend);
+              }
+
+              private static int SharedRoom()
+              {
+                  var client = AmongUsClient.Instance;
+                  return client != null ? client.GameId : 0;
+              }
+
+              private static bool SharedAllowed()
+              {
+                  var client = AmongUsClient.Instance;
+                  return client != null
+                      && client.AmHost
+                          && client.NetworkMode == NetworkModes.OnlineGame
+                      && LobbyBehaviour.Instance != null
+                      && client.GameId != 0;
+              }
+
+              internal static bool SharedBeforeStart()
+              {
+                  if (_shared.Count == 0)
+                  {
+                      _sharedPositions.Clear();
+                      return true;
+                  }
+                  var client = AmongUsClient.Instance;
+                  if (client == null || !client.AmHost || SharedRoom() != _sharedRoom)
+                      return true;
+                  return SharedClear(true);
+              }
+
+              private static bool SharedClear(bool send)
+              {
+                  _sharedPositions.Clear();
+                  bool ok = true;
+                  for (int i = _shared.Count - 1; i >= 0; i--)
+                  {
+                      var pc = _shared[i];
+                      try
+                      {
+                          if (!send || pc == null)
+                          {
+                              _shared.RemoveAt(i);
+                              continue;
+                          }
+                          if (!pc.notRealPlayer)
+                          {
+                              ok = false;
+                              continue;
+                          }
+                          pc.Despawn();
+                          _shared.RemoveAt(i);
+                      }
+                      catch
+                      {
+                          ok = false;
+                      }
+                  }
+                  if (_shared.Count == 0)
+                      _sharedRoom = 0;
+                  return ok;
+              }
+
+              private static bool SpawnShared(Vector3 at)
+              {
+                  var client = AmongUsClient.Instance;
+                  var me = PlayerControl.LocalPlayer;
+                  if (client == null || me == null || me.Data == null || client.PlayerPrefab == null)
+                      return false;
+
+                  var prefab = client.PlayerPrefab;
+                  var prefabGo = prefab.gameObject;
+                  bool wasActive = prefabGo.activeSelf;
+                  PlayerControl pc = null;
+                  bool submitted = false;
+                  try
+                  {
+                      prefabGo.SetActive(false);
+                      try
+                      {
+                          pc = UnityEngine.Object.Instantiate(prefab);
+                          if (pc == null) return false;
+                          pc.PlayerId = me.PlayerId;
+                          pc.isNew = false;
+                          pc.notRealPlayer = true;
+                          if (!pc.notRealPlayer) return false;
+                          pc.transform.position = at;
+                          pc.gameObject.SetActive(true);
+                      }
+                      finally
+                      {
+                          prefabGo.SetActive(wasActive);
+                      }
+
+                      if (!SharedAllowed()) return false;
+                      _shared.Add(pc);
+                      submitted = true;
+                      client.Spawn(pc, -2, SpawnFlags.None);
+                      pc.transform.position = at;
+                      if (pc.Collider != null) pc.Collider.enabled = false;
+                      if (pc.MyPhysics != null) pc.MyPhysics.enabled = false;
+                      if (pc.NetTransform != null) pc.NetTransform.enabled = false;
+                      return true;
+                  }
+                  catch (Exception ex)
+                  {
+                      NocturnePlugin.Logger?.LogWarning("Shared clone spawn error: " + ex.Message);
+                      return false;
+                  }
+                  finally
+                  {
+                      if (!submitted && pc != null && pc.gameObject != null)
+                          UnityEngine.Object.Destroy(pc.gameObject);
+                  }
+              }
+
+              private static void TickShared()
+              {
+                  try
+                  {
+                      if (_sharedRoom != 0 && SharedRoom() != _sharedRoom)
+                          SharedClear(false);
+
+                      if ((_shared.Count > 0 || _sharedPositions.Count > 0) && !SharedAllowed())
+                      {
+                          var client = AmongUsClient.Instance;
+                          bool canSend = client != null && client.AmHost && SharedRoom() == _sharedRoom;
+                          SharedClear(canSend);
+                          return;
+                      }
+
+                      if (_sharedPositions.Count > 0 && Time.unscaledTime >= _sharedNext)
+                      {
+                          _sharedNext = Time.unscaledTime + 0.12f;
+                          var pos = _sharedPositions.Dequeue();
+                          SpawnShared(pos);
+                      }
+                  }
+                  catch { }
+              }
+          }
+
+          [HarmonyPatch(typeof(GameStartManager), nameof(GameStartManager.BeginGame))]
+          internal static class SharedClonesBeginGamePatch
+          {
+              public static bool Prefix()
+              {
+                  return NocturneLobbyClones.SharedBeforeStart();
+              }
+          }
+          '''
+          clones_path.write_text(clones_cs, encoding="utf-8")
 
           print("Applied Android UX fixes: nameplate stability, lobby row sizing, and search soft keyboard.")
           PY
