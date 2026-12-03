@@ -813,6 +813,390 @@ jobs:
           '''
           clones_path.write_text(clones_cs, encoding="utf-8")
 
+          # 5. Add optional custom/preset names, manual control modes, steering, and chat control to NocturneDummies
+          cfg_path = root / "Core/NocturneConfig.cs"
+          if not cfg_path.is_file():
+              cfg_path = next((c for c in sorted(root.rglob("*.cs")) if "DummyReportBodies" in c.read_text(encoding="utf-8-sig")), None)
+          if cfg_path is None:
+              raise SystemExit("NocturneConfig.cs not found")
+          cfg = cfg_path.read_text(encoding="utf-8-sig")
+
+          cfg_decl_anchor = "    internal static ConfigEntry<bool> DummyReportBodies;"
+          if cfg_decl_anchor not in cfg:
+              raise SystemExit("DummyReportBodies declaration not found in NocturneConfig.cs")
+          cfg = cfg.replace(
+              cfg_decl_anchor,
+              cfg_decl_anchor + "\n"
+              "    internal static ConfigEntry<int> DummyNameMode;\n"
+              "    internal static ConfigEntry<int> DummyNamePreset;\n"
+              "    internal static ConfigEntry<string> DummyCustomName;\n"
+              "    internal static ConfigEntry<int> DummyControlMode;\n"
+              "    internal static ConfigEntry<int> DummySteerTarget;\n"
+              "    internal static ConfigEntry<bool> DummyAiChatEnabled;",
+              1,
+          )
+
+          cfg_bind_anchor = '        DummyReportBodies = config.Bind("Host", "DummiesReportBodies", true, "Dummies report bodies, chat and vote.");'
+          if cfg_bind_anchor not in cfg:
+              raise SystemExit("DummyReportBodies bind not found in NocturneConfig.cs")
+          cfg = cfg.replace(
+              cfg_bind_anchor,
+              cfg_bind_anchor + "\n"
+              '        DummyNameMode = config.Bind("Host", "DummyNameMode", 0, "0=Random, 1=Preset, 2=Custom");\n'
+              '        DummyNamePreset = config.Bind("Host", "DummyNamePreset", 0, "Selected dummy preset name index");\n'
+              '        DummyCustomName = config.Bind("Host", "DummyCustomName", "Dummy", "Custom dummy name");\n'
+              '        DummyControlMode = config.Bind("Host", "DummyControlMode", 0, "0=AI, 1=Follow, 2=Mirror, 3=Steer");\n'
+              '        DummySteerTarget = config.Bind("Host", "DummySteerTarget", -1, "-1=All dummies, >=0=index");\n'
+              '        DummyAiChatEnabled = config.Bind("Host", "DummyAiChatEnabled", true, "Allow dummy AI chat");',
+              1,
+          )
+          cfg_path.write_text(cfg, encoding="utf-8")
+
+          dummy_ctrl_path = root / "Host/NocturneDummyControl.cs"
+          dummy_ctrl_path.parent.mkdir(parents=True, exist_ok=True)
+          dummy_ctrl_cs = r'''using System;
+          using System.Collections.Generic;
+          using UnityEngine;
+
+          namespace Nocturne;
+
+          internal static class NocturneDummyControl
+          {
+              internal static readonly string[] PresetNames =
+              {
+                  "Crewmate", "Impostor", "Guardian", "Agent", "Shadow", "Nova",
+                  "Pixel", "Ghost", "Pilot", "Chef", "Medic", "Bot"
+              };
+
+              internal static float SteerX;
+              internal static float SteerY;
+              private static Vector3 _lastHostPos;
+              private static bool _hasHostPos;
+
+              internal static string NameModeLabel()
+              {
+                  return NocturneConfig.DummyNameMode.Value switch
+                  {
+                      1 => "Preset",
+                      2 => "Custom",
+                      _ => "Random",
+                  };
+              }
+
+              internal static string CurrentPresetName()
+              {
+                  int idx = NocturneConfig.DummyNamePreset.Value;
+                  if (idx < 0 || idx >= PresetNames.Length) idx = 0;
+                  return PresetNames[idx];
+              }
+
+              internal static string ControlModeLabel()
+              {
+                  return NocturneConfig.DummyControlMode.Value switch
+                  {
+                      1 => "Follow",
+                      2 => "Mirror",
+                      3 => "Steer",
+                      _ => "AI",
+                  };
+              }
+
+              internal static string TargetLabel(int count)
+              {
+                  int t = NocturneConfig.DummySteerTarget.Value;
+                  if (t < 0 || t >= count) return "All";
+                  return "#" + (t + 1);
+              }
+
+              internal static List<PlayerControl> SelectTargets(IList<PlayerControl> all)
+              {
+                  var res = new List<PlayerControl>();
+                  if (all == null) return res;
+                  int t = NocturneConfig.DummySteerTarget.Value;
+                  if (t >= 0 && t < all.Count)
+                  {
+                      if (all[t] != null) res.Add(all[t]);
+                      return res;
+                  }
+                  for (int i = 0; i < all.Count; i++)
+                  {
+                      if (all[i] != null) res.Add(all[i]);
+                  }
+                  return res;
+              }
+
+              internal static void TickControl(IList<PlayerControl> bots)
+              {
+                  var host = PlayerControl.LocalPlayer;
+                  if (host == null || bots == null || bots.Count == 0)
+                  {
+                      _hasHostPos = false;
+                      return;
+                  }
+
+                  Vector3 hostPos = host.transform.position;
+                  Vector3 hostDelta = _hasHostPos ? (hostPos - _lastHostPos) : Vector3.zero;
+                  _lastHostPos = hostPos;
+                  _hasHostPos = true;
+
+                  int mode = NocturneConfig.DummyControlMode.Value;
+                  var targets = SelectTargets(bots);
+                  for (int i = 0; i < targets.Count; i++)
+                  {
+                      var dm = targets[i];
+                      if (dm == null || dm.Data == null || dm.Data.IsDead) continue;
+
+                      if (mode == 1) // Follow host
+                      {
+                          float angle = (i * 2.1f);
+                          Vector3 goal = hostPos + new Vector3(Mathf.Cos(angle) * 1.1f, Mathf.Sin(angle) * 1.1f, 0f);
+                          Vector3 cur = dm.transform.position;
+                          Vector3 diff = goal - cur;
+                          if (diff.magnitude > 0.2f)
+                          {
+                              Vector3 step = diff.normalized * Mathf.Min(diff.magnitude, 4.5f * Time.fixedDeltaTime);
+                              MoveDummy(dm, cur + step, diff.normalized * 4.5f);
+                          }
+                          else if (dm.MyPhysics?.body != null)
+                          {
+                              dm.MyPhysics.body.velocity = Vector2.zero;
+                          }
+                      }
+                      else if (mode == 2) // Mirror host movement
+                      {
+                          if (hostDelta.sqrMagnitude > 0.00001f)
+                              MoveDummy(dm, dm.transform.position + hostDelta, (Vector2)(hostDelta / Mathf.Max(Time.fixedDeltaTime, 0.01f)));
+                          else if (dm.MyPhysics?.body != null)
+                              dm.MyPhysics.body.velocity = Vector2.zero;
+                      }
+                      else if (mode == 3) // Manual steer
+                      {
+                          Vector2 dir = new Vector2(SteerX, SteerY);
+                          if (dir.sqrMagnitude > 0.01f)
+                          {
+                              dir.Normalize();
+                              Vector3 delta = new Vector3(dir.x, dir.y, 0f) * (4.2f * Time.fixedDeltaTime);
+                              MoveDummy(dm, dm.transform.position + delta, dir * 4.2f);
+                          }
+                          else if (dm.MyPhysics?.body != null)
+                          {
+                              dm.MyPhysics.body.velocity = Vector2.zero;
+                          }
+                      }
+                  }
+              }
+
+              private static void MoveDummy(PlayerControl dm, Vector3 pos, Vector2 vel)
+              {
+                  try
+                  {
+                      dm.transform.position = pos;
+                      if (dm.MyPhysics?.body != null)
+                          dm.MyPhysics.body.velocity = vel;
+                      if (dm.NetTransform != null)
+                          dm.NetTransform.SnapTo(pos);
+                  }
+                  catch { }
+              }
+
+              internal static void TeleportToHost(IList<PlayerControl> bots)
+              {
+                  var host = PlayerControl.LocalPlayer;
+                  if (host == null || bots == null) return;
+                  Vector3 hostPos = host.transform.position;
+                  var targets = SelectTargets(bots);
+                  for (int i = 0; i < targets.Count; i++)
+                  {
+                      var dm = targets[i];
+                      if (dm == null) continue;
+                      float a = i * 1.4f;
+                      Vector3 pos = hostPos + new Vector3(Mathf.Cos(a) * 0.7f, Mathf.Sin(a) * 0.7f, 0f);
+                      MoveDummy(dm, pos, Vector2.zero);
+                  }
+              }
+          }
+          '''
+          dummy_ctrl_path.write_text(dummy_ctrl_cs, encoding="utf-8")
+
+          # Patch NocturneDummies.cs
+          dummies_path = root / "Host/NocturneDummies.cs"
+          dummies = dummies_path.read_text(encoding="utf-8-sig")
+
+          # Rename PickName() -> PickRandomName() and insert mode-aware PickName()
+          if "private static string PickName()" not in dummies:
+              raise SystemExit("PickName() not found in NocturneDummies.cs")
+          dummies = dummies.replace("private static string PickName()", "private static string PickRandomName()", 1)
+          pick_wrapper = (
+              "    private static string PickName()\n"
+              "    {\n"
+              "        int mode = NocturneConfig.DummyNameMode.Value;\n"
+              "        if (mode == 1)\n"
+              "            return NocturneDummyControl.CurrentPresetName();\n"
+              "        if (mode == 2)\n"
+              "        {\n"
+              "            string custom = (NocturneConfig.DummyCustomName.Value ?? string.Empty).Trim();\n"
+              "            if (custom.Length > 0) return custom;\n"
+              "        }\n"
+              "        return PickRandomName();\n"
+              "    }\n\n"
+              "    private static string PickRandomName()"
+          )
+          dummies = dummies.replace("    private static string PickRandomName()", pick_wrapper, 1)
+
+          # Route MoveBots / NocturneDummyAI.Tick through DummyControlMode
+          ai_call = "NocturneDummyAI.Tick(_scratch);"
+          if ai_call not in dummies:
+              raise SystemExit("NocturneDummyAI.Tick(_scratch) not found in NocturneDummies.cs")
+          dummies = dummies.replace(
+              ai_call,
+              "if (NocturneConfig.DummyControlMode.Value == 0) NocturneDummyAI.Tick(_scratch); else NocturneDummyControl.TickControl(_scratch);",
+              1,
+          )
+
+          # Gate NocturneDummyChat.Tick with DummyAiChatEnabled
+          dummies = re.sub(
+              r"(NocturneDummyChat\.Tick\([^;]*\);)",
+              r"if (NocturneConfig.DummyAiChatEnabled.Value) \1",
+              dummies,
+          )
+
+          # Add helper methods at the end of class NocturneDummies (before last closing brace)
+          last_brace = dummies.rfind("}")
+          if last_brace < 0:
+              raise SystemExit("Closing brace not found in NocturneDummies.cs")
+          dummy_helpers = """
+              internal static int ActiveCount => _bots.Count;
+
+              internal static void TeleportSelectedToHost()
+              {
+                  var list = new List<PlayerControl>(_bots.Values);
+                  NocturneDummyControl.TeleportToHost(list);
+              }
+
+              internal static string RenameSelected(string newName)
+              {
+                  string clean = (newName ?? string.Empty).Trim();
+                  if (clean.Length == 0) return "Enter a name first";
+                  var list = NocturneDummyControl.SelectTargets(new List<PlayerControl>(_bots.Values));
+                  if (list.Count == 0) return "No dummies spawned";
+                  for (int i = 0; i < list.Count; i++)
+                  {
+                      var dm = list[i];
+                      if (dm == null) continue;
+                      SetName(dm, clean);
+                  }
+                  return $"Renamed {list.Count} dummy(s)";
+              }
+
+              internal static string SendChatAsSelected(string message)
+              {
+                  string msg = (message ?? string.Empty).Trim();
+                  if (msg.Length == 0) return "Enter a chat message first";
+                  var list = NocturneDummyControl.SelectTargets(new List<PlayerControl>(_bots.Values));
+                  if (list.Count == 0) return "No dummies spawned";
+                  int sent = 0;
+                  for (int i = 0; i < list.Count; i++)
+                  {
+                      var dm = list[i];
+                      if (dm == null || dm.Data == null || dm.Data.IsDead) continue;
+                      try
+                      {
+                          dm.RpcSendChat(msg);
+                          sent++;
+                          if (NocturneConfig.DummySteerTarget.Value < 0) break;
+                      }
+                      catch { }
+                  }
+                  return sent > 0 ? "Dummy sent chat" : "No alive dummy to chat";
+              }
+          """
+          dummies = dummies[:last_brace] + dummy_helpers + "\n}\n"
+          dummies_path.write_text(dummies, encoding="utf-8")
+
+          # Patch NocturneMenu.Tabs.cs Dummies card
+          tabs_path = root / "Menu/NocturneMenu.Tabs.cs"
+          if not tabs_path.is_file():
+              tabs_path = next((c for c in sorted(root.rglob("*.cs")) if "NocturneDummies.SpawnNow()" in c.read_text(encoding="utf-8-sig")), None)
+          if tabs_path is None:
+              raise SystemExit("NocturneMenu.Tabs.cs not found")
+          tabs = tabs_path.read_text(encoding="utf-8-sig")
+
+          tabs = tabs.replace(
+              'b = Card(x, ref y, w, NocturneText.T("Манекены (хост)", "Dummies (host)"), 4f * RowH + 40f, true);',
+              'b = Card(x, ref y, w, NocturneText.T("Манекены (хост)", "Dummies (host)"), 11f * RowH + 48f, true);',
+              1,
+          )
+
+          spawn_btn_line = 'if (SmallButton(Ui.R(b.m_XMin + b.m_Width - 150f, by, 148f, 24f), NocturneText.T("СПАВН МАНЕКЕНА", "SPAWN DUMMY"), NocturneStyle.Current.Accent))
+            NocturneToast.Push(NocturneText.T("Манекен", "Dummy"), NocturneDummies.SpawnNow(), 2.5f, NocturneNotifyKind.Info);'
+          if spawn_btn_line not in tabs:
+              raise SystemExit("SPAWN DUMMY button anchor not found in NocturneMenu.Tabs.cs")
+
+          extra_ui = """
+                  by += 28f;
+                  // Name mode + Preset + Custom Name
+                  if (SmallButton(Ui.R(b.m_XMin + 2f, by, 108f, 24f), "Name: " + NocturneDummyControl.NameModeLabel(), NocturneStyle.Current.Accent))
+                      NocturneConfig.DummyNameMode.Value = (NocturneConfig.DummyNameMode.Value + 1) % 3;
+                  if (SmallButton(Ui.R(b.m_XMin + 114f, by, 130f, 24f), "Preset: " + NocturneDummyControl.CurrentPresetName(), NocturneStyle.Current.Accent))
+                      NocturneConfig.DummyNamePreset.Value = (NocturneConfig.DummyNamePreset.Value + 1) % NocturneDummyControl.PresetNames.Length;
+                  if (SmallButton(Ui.R(b.m_XMin + b.m_Width - 92f, by, 90f, 24f), "RENAME", NocturneStyle.Current.Accent))
+                      NocturneToast.Push("Dummy", NocturneDummies.RenameSelected(NocturneConfig.DummyNameMode.Value == 1 ? NocturneDummyControl.CurrentPresetName() : NocturneConfig.DummyCustomName.Value), 2.0f, NocturneNotifyKind.Info);
+
+                  by += 28f;
+                  NocturneConfig.DummyCustomName.Value = CustomText(Ui.R(b.m_XMin + 2f, by, b.m_Width - 4f, 24f), NocturneConfig.DummyCustomName.Value ?? "", "dummyCustomName", 16, null, 8f);
+
+                  by += 28f;
+                  // Control mode + Target + TP to Me
+                  if (SmallButton(Ui.R(b.m_XMin + 2f, by, 126f, 24f), "Ctrl: " + NocturneDummyControl.ControlModeLabel(), NocturneStyle.Current.Accent))
+                      NocturneConfig.DummyControlMode.Value = (NocturneConfig.DummyControlMode.Value + 1) % 4;
+                  if (SmallButton(Ui.R(b.m_XMin + 132f, by, 90f, 24f), "Who: " + NocturneDummyControl.TargetLabel(NocturneDummies.ActiveCount), NocturneStyle.Current.Accent))
+                  {
+                      int cnt = NocturneDummies.ActiveCount;
+                      int cur = NocturneConfig.DummySteerTarget.Value + 1;
+                      NocturneConfig.DummySteerTarget.Value = cur >= cnt ? -1 : cur;
+                  }
+                  if (SmallButton(Ui.R(b.m_XMin + b.m_Width - 96f, by, 94f, 24f), "TP TO ME", NocturneStyle.Current.Accent))
+                      NocturneDummies.TeleportSelectedToHost();
+
+                  by += 28f;
+                  // Manual steering pad
+                  float sw = 44f;
+                  if (SmallButton(Ui.R(b.m_XMin + 2f, by, sw, 24f), "LEFT", NocturneStyle.Current.Accent)) { NocturneConfig.DummyControlMode.Value = 3; NocturneDummyControl.SteerX = -1f; NocturneDummyControl.SteerY = 0f; }
+                  if (SmallButton(Ui.R(b.m_XMin + 2f + (sw + 4f), by, sw, 24f), "UP", NocturneStyle.Current.Accent)) { NocturneConfig.DummyControlMode.Value = 3; NocturneDummyControl.SteerX = 0f; NocturneDummyControl.SteerY = 1f; }
+                  if (SmallButton(Ui.R(b.m_XMin + 2f + 2f * (sw + 4f), by, sw, 24f), "DOWN", NocturneStyle.Current.Accent)) { NocturneConfig.DummyControlMode.Value = 3; NocturneDummyControl.SteerX = 0f; NocturneDummyControl.SteerY = -1f; }
+                  if (SmallButton(Ui.R(b.m_XMin + 2f + 3f * (sw + 4f), by, sw, 24f), "RIGHT", NocturneStyle.Current.Accent)) { NocturneConfig.DummyControlMode.Value = 3; NocturneDummyControl.SteerX = 1f; NocturneDummyControl.SteerY = 0f; }
+                  if (SmallButton(Ui.R(b.m_XMin + 2f + 4f * (sw + 4f), by, sw + 8f, 24f), "STOP", NocturneStyle.Current.Accent)) { NocturneDummyControl.SteerX = 0f; NocturneDummyControl.SteerY = 0f; }
+
+                  by += 28f;
+                  Toggle(b.m_XMin, ref by, b.m_Width, "Dummy AI chat (optional)", NocturneConfig.DummyAiChatEnabled);
+                  string _dummyChatInput = CustomText(Ui.R(b.m_XMin + 2f, by, b.m_Width - 82f, 24f), _dummyChatBuf ?? "", "dummyChatMsg", 80, null, 8f);
+                  _dummyChatBuf = _dummyChatInput;
+                  if (SmallButton(Ui.R(b.m_XMin + b.m_Width - 76f, by, 74f, 24f), "SEND", NocturneStyle.Current.Accent))
+                  {
+                      NocturneToast.Push("Dummy Chat", NocturneDummies.SendChatAsSelected(_dummyChatBuf), 2.0f, NocturneNotifyKind.Info);
+                      _dummyChatBuf = "";
+                  }"""
+
+          tabs = "    private static string _dummyChatBuf = "";\n" + tabs if "_dummyChatBuf" not in tabs else tabs
+          # Place _dummyChatBuf inside class NocturneMenu rather than outside namespace
+          tabs = tabs.replace("    private static string _dummyChatBuf = "";\n", "", 1)
+          tabs = tabs.replace(
+              "partial class NocturneMenu",
+              "partial class NocturneMenu\n{\n    private static string _dummyChatBuf = \"\";",
+              1,
+          )
+          # Wait: if partial class NocturneMenu already has '{' on next line, put field inside existing '{'
+          tabs = tabs.replace("partial class NocturneMenu\n{\n    private static string _dummyChatBuf = \"\";", "partial class NocturneMenu", 1)
+          tabs = re.sub(
+              r"(partial class NocturneMenu[^{]*\{)",
+              r'\1\n    private static string _dummyChatBuf = "";',
+              tabs,
+              count=1,
+          )
+
+          tabs = tabs.replace(spawn_btn_line, spawn_btn_line + "\n" + extra_ui, 1)
+          tabs_path.write_text(tabs, encoding="utf-8")
+
           print("Applied Android UX fixes: nameplate stability, lobby row sizing, and search soft keyboard.")
           PY
 
