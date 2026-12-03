@@ -615,16 +615,46 @@ jobs:
               internal static Vector3 FormationPos(int idx, int i, int total, Vector3 c)
               {
                   if (total <= 0) total = 1;
-                  float scale = FormScale();
+                  float scale = FormScale() * Math.Max(1f, total / 12f);
                   double t = 2.0 * Math.PI * i / total;
-                  if (idx == 1) // Heart
+                  switch (idx)
                   {
-                      float x = (float)(2.0 * Math.Pow(Math.Sin(t), 3) * 0.75 * scale);
-                      float y = (float)((13.0 * Math.Cos(t) - 5.0 * Math.Cos(2.0 * t) - 2.0 * Math.Cos(3.0 * t) - Math.Cos(4.0 * t)) / 9.0 * 0.75 * scale);
-                      return new Vector3(c.x + x, c.y + y, c.z);
+                      case 1: // Heart
+                      {
+                          float x = (float)(2.0 * Math.Pow(Math.Sin(t), 3) * 0.75 * scale);
+                          float y = (float)((13.0 * Math.Cos(t) - 5.0 * Math.Cos(2.0 * t) - 2.0 * Math.Cos(3.0 * t) - Math.Cos(4.0 * t)) / 9.0 * 0.75 * scale);
+                          return new Vector3(c.x + x, c.y + y, c.z);
+                      }
+                      case 2: // Spiral
+                      {
+                          float r = (0.5f + 2.2f * ((float)i / Math.Max(1, total - 1))) * FormScale();
+                          double a = t * 2.0;
+                          return new Vector3(c.x + r * (float)Math.Cos(a), c.y + r * (float)Math.Sin(a), c.z);
+                      }
+                      case 3: // Grid
+                      {
+                          int cols = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(total)));
+                          int row = i / cols;
+                          int col = i % cols;
+                          float sp = 0.85f * FormScale();
+                          return new Vector3(c.x + (col - (cols - 1) * 0.5f) * sp, c.y - row * sp, c.z);
+                      }
+                      case 4: // Line
+                      {
+                          float sp = 0.75f * FormScale();
+                          return new Vector3(c.x + (i - (total - 1) * 0.5f) * sp, c.y, c.z);
+                      }
+                      case 5: // Star
+                      {
+                          float r = ((i % 2 == 0) ? 2.1f : 0.95f) * scale;
+                          return new Vector3(c.x + r * (float)Math.Cos(t), c.y + r * (float)Math.Sin(t), c.z);
+                      }
+                      default: // Circle
+                      {
+                          float radius = 1.8f * scale;
+                          return new Vector3(c.x + radius * (float)Math.Cos(t), c.y + radius * (float)Math.Sin(t), c.z);
+                      }
                   }
-                  float radius = 1.8f * scale;
-                  return new Vector3(c.x + radius * (float)Math.Cos(t), c.y + radius * (float)Math.Sin(t), c.z);
               }
 
               internal void BuildFormation(int idx)
@@ -637,7 +667,7 @@ jobs:
                   var me = PlayerControl.LocalPlayer;
                   if (me == null) return;
                   SharedClear(true);
-                  int count = Math.Clamp(NocturneConfig.LobbyCloneSpawnCount.Value, 2, 20);
+                  int count = Math.Clamp(NocturneConfig.LobbyCloneSpawnCount.Value, 2, 60);
                   Vector3 center = me.transform.position;
                   _sharedRoom = SharedRoom();
                   for (int i = 0; i < count; i++)
@@ -652,7 +682,86 @@ jobs:
 
               internal void BuildText(string text)
               {
-                  BuildFormation(NocturneConfig.CloneFormation.Value);
+                  if (!SharedAllowed())
+                  {
+                      NocturnePlugin.Logger?.LogWarning("Shared clones require being the host of an online pregame lobby.");
+                      return;
+                  }
+                  string clean = (text ?? string.Empty).Trim().ToUpperInvariant();
+                  if (clean.Length == 0)
+                  {
+                      BuildFormation(NocturneConfig.CloneFormation.Value);
+                      return;
+                  }
+                  var me = PlayerControl.LocalPlayer;
+                  if (me == null) return;
+                  SharedClear(true);
+                  Vector3 center = me.transform.position;
+                  float step = 0.45f * FormScale();
+                  _sharedRoom = SharedRoom();
+                  int queued = 0;
+                  float cursorX = -(clean.Length * 4f * step) * 0.5f;
+                  for (int ci = 0; ci < clean.Length && queued < 60; ci++)
+                  {
+                      string[] glyph = Glyph(clean[ci]);
+                      for (int gy = 0; gy < 5 && queued < 60; gy++)
+                      {
+                          for (int gx = 0; gx < 3 && queued < 60; gx++)
+                          {
+                              if (glyph[gy][gx] == '#')
+                              {
+                                  _sharedPositions.Enqueue(new Vector3(center.x + cursorX + gx * step, center.y + (2 - gy) * step, center.z));
+                                  queued++;
+                              }
+                          }
+                      }
+                      cursorX += 4f * step;
+                  }
+                  _sharedNext = Time.unscaledTime;
+              }
+
+              private static string[] Glyph(char c)
+              {
+                  return c switch
+                  {
+                      'A' => new[] { ".#.", "#.#", "###", "#.#", "#.#" },
+                      'B' => new[] { "##.", "#.#", "##.", "#.#", "##." },
+                      'C' => new[] { ".##", "#..", "#..", "#..", ".##" },
+                      'D' => new[] { "##.", "#.#", "#.#", "#.#", "##." },
+                      'E' => new[] { "###", "#..", "##.", "#..", "###" },
+                      'F' => new[] { "###", "#..", "##.", "#..", "#.." },
+                      'G' => new[] { ".##", "#..", "#.#", "#.#", ".##" },
+                      'H' => new[] { "#.#", "#.#", "###", "#.#", "#.#" },
+                      'I' => new[] { "###", ".#.", ".#.", ".#.", "###" },
+                      'J' => new[] { "..#", "..#", "..#", "#.#", ".#." },
+                      'K' => new[] { "#.#", "#.#", "##.", "#.#", "#.#" },
+                      'L' => new[] { "#..", "#..", "#..", "#..", "###" },
+                      'M' => new[] { "#.#", "###", "#.#", "#.#", "#.#" },
+                      'N' => new[] { "#.#", "###", "###", "#.#", "#.#" },
+                      'O' => new[] { ".#.", "#.#", "#.#", "#.#", ".#." },
+                      'P' => new[] { "##.", "#.#", "##.", "#..", "#.." },
+                      'Q' => new[] { ".#.", "#.#", "#.#", ".##", "..#" },
+                      'R' => new[] { "##.", "#.#", "##.", "#.#", "#.#" },
+                      'S' => new[] { ".##", "#..", ".#.", "..#", "##." },
+                      'T' => new[] { "###", ".#.", ".#.", ".#.", ".#." },
+                      'U' => new[] { "#.#", "#.#", "#.#", "#.#", "###" },
+                      'V' => new[] { "#.#", "#.#", "#.#", "#.#", ".#." },
+                      'W' => new[] { "#.#", "#.#", "#.#", "###", "#.#" },
+                      'X' => new[] { "#.#", "#.#", ".#.", "#.#", "#.#" },
+                      'Y' => new[] { "#.#", "#.#", ".#.", ".#.", ".#." },
+                      'Z' => new[] { "###", "..#", ".#.", "#..", "###" },
+                      '0' => new[] { "###", "#.#", "#.#", "#.#", "###" },
+                      '1' => new[] { ".#.", "##.", ".#.", ".#.", "###" },
+                      '2' => new[] { "###", "..#", "###", "#..", "###" },
+                      '3' => new[] { "###", "..#", "###", "..#", "###" },
+                      '4' => new[] { "#.#", "#.#", "###", "..#", "..#" },
+                      '5' => new[] { "###", "#..", "###", "..#", "###" },
+                      '6' => new[] { "###", "#..", "###", "#.#", "###" },
+                      '7' => new[] { "###", "..#", "..#", "..#", "..#" },
+                      '8' => new[] { "###", "#.#", "###", "#.#", "###" },
+                      '9' => new[] { "###", "#.#", "###", "..#", "###" },
+                      _ => new[] { "...", "...", "...", "...", "..." },
+                  };
               }
 
               internal void ClearAll()
@@ -1127,8 +1236,7 @@ jobs:
               1,
           )
 
-          spawn_btn_line = 'if (SmallButton(Ui.R(b.m_XMin + b.m_Width - 150f, by, 148f, 24f), NocturneText.T("СПАВН МАНЕКЕНА", "SPAWN DUMMY"), NocturneStyle.Current.Accent))
-            NocturneToast.Push(NocturneText.T("Манекен", "Dummy"), NocturneDummies.SpawnNow(), 2.5f, NocturneNotifyKind.Info);'
+          spawn_btn_line = 'if (SmallButton(Ui.R(b.m_XMin + b.m_Width - 150f, by, 148f, 24f), NocturneText.T("СПАВН МАНЕКЕНА", "SPAWN DUMMY"), NocturneStyle.Current.Accent))\n            NocturneToast.Push(NocturneText.T("Манекен", "Dummy"), NocturneDummies.SpawnNow(), 2.5f, NocturneNotifyKind.Info);'
           if spawn_btn_line not in tabs:
               raise SystemExit("SPAWN DUMMY button anchor not found in NocturneMenu.Tabs.cs")
 
