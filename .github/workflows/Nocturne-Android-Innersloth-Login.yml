@@ -977,6 +977,7 @@ jobs:
                   "Pixel", "Ghost", "Pilot", "Chef", "Medic", "Bot"
               };
 
+              internal static string DummyChatBuf = "";
               internal static float SteerX;
               internal static float SteerY;
               private static Vector3 _lastHostPos;
@@ -1169,10 +1170,7 @@ jobs:
               dummies,
           )
 
-          # Add helper methods at the end of class NocturneDummies (before last closing brace)
-          last_brace = dummies.rfind("}")
-          if last_brace < 0:
-              raise SystemExit("Closing brace not found in NocturneDummies.cs")
+          # Add helper methods inside class NocturneDummies (right before PickName)
           dummy_helpers = """
               internal static int ActiveCount => _bots.Count;
 
@@ -1219,7 +1217,7 @@ jobs:
                   return sent > 0 ? "Dummy sent chat" : "No alive dummy to chat";
               }
           """
-          dummies = dummies[:last_brace] + dummy_helpers + "\n}\n"
+          dummies = dummies.replace("    private static string PickName()", dummy_helpers + "\n    private static string PickName()", 1)
           dummies_path.write_text(dummies, encoding="utf-8")
 
           # Patch NocturneMenu.Tabs.cs Dummies card
@@ -1277,22 +1275,13 @@ jobs:
 
                   by += 28f;
                   Toggle(b.m_XMin, ref by, b.m_Width, "Dummy AI chat (optional)", NocturneConfig.DummyAiChatEnabled);
-                  string _dummyChatInput = CustomText(Ui.R(b.m_XMin + 2f, by, b.m_Width - 82f, 24f), _dummyChatBuf ?? "", "dummyChatMsg", 80, null, 8f);
-                  _dummyChatBuf = _dummyChatInput;
+                  NocturneDummyControl.DummyChatBuf = CustomText(Ui.R(b.m_XMin + 2f, by, b.m_Width - 82f, 24f), NocturneDummyControl.DummyChatBuf ?? "", "dummyChatMsg", 80, null, 8f);
                   if (SmallButton(Ui.R(b.m_XMin + b.m_Width - 76f, by, 74f, 24f), "SEND", NocturneStyle.Current.Accent))
                   {
-                      NocturneToast.Push("Dummy Chat", NocturneDummies.SendChatAsSelected(_dummyChatBuf), 2.0f, NocturneNotifyKind.Info);
-                      _dummyChatBuf = "";
+                      NocturneToast.Push("Dummy Chat", NocturneDummies.SendChatAsSelected(NocturneDummyControl.DummyChatBuf), 2.0f, NocturneNotifyKind.Info);
+                      NocturneDummyControl.DummyChatBuf = "";
                   }"""
 
-          tabs = "    private static string _dummyChatBuf = "";\n" + tabs if "_dummyChatBuf" not in tabs else tabs
-          # Place _dummyChatBuf inside class NocturneMenu rather than outside namespace
-          tabs = tabs.replace("    private static string _dummyChatBuf = "";\n", "", 1)
-          tabs = tabs.replace(
-              "partial class NocturneMenu",
-              "partial class NocturneMenu\n{\n    private static string _dummyChatBuf = \"\";",
-              1,
-          )
           # Wait: if partial class NocturneMenu already has '{' on next line, put field inside existing '{'
           tabs = tabs.replace("partial class NocturneMenu\n{\n    private static string _dummyChatBuf = \"\";", "partial class NocturneMenu", 1)
           tabs = re.sub(
