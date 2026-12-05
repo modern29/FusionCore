@@ -1,0 +1,701 @@
+name: Nocturne Android - Starlight 2.3.2
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/Nocturne-Starlight-Android.yml'
+      - 'interop/**'
+
+permissions:
+  contents: read
+
+env:
+  STARLIGHT_VERSION: "2320"
+  STARLIGHT_APK_URL: "https://github.com/All-Of-Us-Mods/starlight-releases/releases/download/2320/starlight-2320.apk"
+  APK_NAME: "Nocturne-Starlight-2.3.2.apk"
+  BEPINEX_VERSION: "6.0.0-be.788"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Download Starlight 2.3.2
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p build
+
+          curl -L --fail --retry 4 --retry-delay 2 \
+            "$STARLIGHT_APK_URL" \
+            -o build/starlight.apk
+
+          test -s build/starlight.apk
+
+          echo "Downloaded Starlight $STARLIGHT_VERSION"
+          sha256sum build/starlight.apk
+
+      - name: Checkout Nocturne source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone https://github.com/Veltrix-s/OnyxMenu.git nocturne-src
+
+          git -C nocturne-src checkout \
+            7779298c15553baeabab95d8ab92b369d3a3af14
+
+      - name: Extract Android interop assemblies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARCHIVE="interop/nocturne-full-interop(1).zip"
+
+          test -s "$ARCHIVE"
+
+          mkdir -p /tmp/nocturne-interop
+
+          unzip -oq "$ARCHIVE" \
+            -d /tmp/nocturne-interop
+
+          test -s /tmp/nocturne-interop/Assembly-CSharp.dll
+          test -s /tmp/nocturne-interop/Il2CppInterop.Runtime.dll
+
+      - name: Prepare Nocturne for Starlight Android
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          root = Path("nocturne-src/src")
+
+          project = root / "Nocturne.csproj"
+          plugin = root / "Core/NocturnePlugin.cs"
+          chat = root / "Chat/ChatPatches.cs"
+          gfx = root / "Music/PlayerGfx.cs"
+
+          for p in (project, plugin, chat, gfx):
+              if not p.is_file():
+                  raise SystemExit(f"Missing required source: {p}")
+
+          source = plugin.read_text(encoding="utf-8-sig")
+
+          # Remove desktop-only BepInProcess restriction.
+          source = source.replace(
+              '[BepInProcess("Among Us.exe")]\n',
+              '',
+              1
+          )
+
+          # Do not initialize desktop-only dependency bootstrap.
+          source = source.replace(
+              "        NocturneDependencies.Setup();\n"
+              "        Logger = Log;\n"
+              "        NocturneDependencies.FlushLog();",
+              "        Logger = Log;",
+              1
+          )
+
+          # Disable desktop-only components.
+          source = source.replace(
+              "        AddTracked<NocturneMusicPlayer>();\n",
+              "",
+              1
+          )
+
+          source = source.replace(
+              "        AddTracked<NocturneDiscordPresence>();\n",
+              "",
+              1
+          )
+
+          # Make component startup non-fatal.
+          pattern = re.compile(
+              r"(?ms)^    private void AddTracked<T>\(\) where T : MonoBehaviour\n"
+              r"    \{\n"
+              r"        T comp = AddComponent<T>\(\);\n"
+              r"        if \(comp != null\)\n"
+              r"            _components\.Add\(comp\);\n"
+              r"    \}"
+          )
+
+          replacement = """    private void AddTracked<T>() where T : MonoBehaviour
+              {
+                  try
+                  {
+                      T comp = AddComponent<T>();
+
+                      if (comp != null)
+                          _components.Add(comp);
+                  }
+                  catch (System.Exception e)
+                  {
+                      Logger?.LogError(
+                          "Android component init failed for "
+                          + typeof(T).FullName
+                          + ": "
+                          + e
+                      );
+                  }
+              }"""
+
+          source, count = pattern.subn(
+              replacement,
+              source
+          )
+
+          if count != 1:
+              raise SystemExit(
+                  f"Unexpected AddTracked<T> count: {count}"
+              )
+
+          plugin.write_text(
+              source,
+              encoding="utf-8"
+          )
+
+          # Android chat compatibility.
+          chat.write_text(
+              chat.read_text(
+                  encoding="utf-8-sig"
+              ).replace(
+                  "box.caretPos",
+                  "cur.Length"
+              ),
+              encoding="utf-8"
+          )
+
+          # Android graphics compatibility.
+          gfx.write_text(
+              gfx.read_text(
+                  encoding="utf-8-sig"
+              ).replace(
+                  "PlayerPoster.W",
+                  "300f"
+              ),
+              encoding="utf-8"
+          )
+
+          tree = ET.parse(project)
+          xml = tree.getroot()
+
+          pg = xml.find("PropertyGroup")
+
+          if pg is None:
+              pg = ET.SubElement(
+                  xml,
+                  "PropertyGroup"
+              )
+
+          def prop(name, value):
+              node = pg.find(name)
+
+              if node is None:
+                  node = ET.SubElement(
+                      pg,
+                      name
+                  )
+
+              node.text = value
+
+          prop(
+              "TargetFramework",
+              "net10.0"
+          )
+
+          prop(
+              "DefineConstants",
+              "$(DefineConstants);NOCTURNE_ANDROID"
+          )
+
+          prop(
+              "CopyLocalLockFileAssemblies",
+              "false"
+          )
+
+          # Remove Windows-only project references.
+          for group in xml.findall("ItemGroup"):
+              for item in list(group):
+
+                  inc = item.attrib.get(
+                      "Include",
+                      ""
+                  ).replace(
+                      "\\",
+                      "/"
+                  ).lower()
+
+                  if (
+                      item.tag == "ProjectReference"
+                      and "winrt/" in inc
+                  ):
+                      group.remove(item)
+
+          android = ET.SubElement(
+              xml,
+              "ItemGroup"
+          )
+
+          for item in (
+              "Extras/NocturneDiscordPresence.cs",
+              "Music/NocturneMusicPlayer.cs",
+              "Music/PlayerPoster.cs",
+              "Music/PlayerPanels.cs",
+              "Music/PlayerCovers.cs",
+          ):
+              ET.SubElement(
+                  android,
+                  "Compile",
+                  {"Remove": item}
+              )
+
+          ET.SubElement(
+              android,
+              "Compile",
+              {"Remove": "Music/**/*.cs"}
+          )
+
+          ET.SubElement(
+              android,
+              "Compile",
+              {"Include": "Music/PlayerGfx.cs"}
+          )
+
+          ET.SubElement(
+              android,
+              "PackageReference",
+              {
+                  "Include": "BepInEx.Unity.IL2CPP",
+                  "Version": os.environ[
+                      "BEPINEX_VERSION"
+                  ],
+                  "PrivateAssets": "all",
+                  "ExcludeAssets": "runtime;native"
+              }
+          )
+
+          ET.indent(
+              tree,
+              space="  "
+          )
+
+          tree.write(
+              project,
+              encoding="utf-8",
+              xml_declaration=True
+          )
+          PY
+
+      - name: Build Nocturne DLL
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT="nocturne-src/src/Nocturne.csproj"
+
+          dotnet nuget remove source bepinex || true
+
+          dotnet nuget add source \
+            https://api.nuget.bepinex.dev/v3/index.json \
+            --name bepinex
+
+          dotnet restore \
+            "$PROJECT" \
+            --verbosity minimal
+
+          python3 <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          root = Path(
+              "/tmp/nocturne-interop"
+          )
+
+          project = Path(
+              "nocturne-src/src/Nocturne.csproj"
+          )
+
+          dlls = {}
+
+          for p in root.rglob("*.dll"):
+              dlls.setdefault(
+                  p.stem.lower(),
+                  p.resolve()
+              )
+
+          if not dlls:
+              raise SystemExit(
+                  "No Android interop DLLs found"
+              )
+
+          tree = ET.parse(project)
+          xml = tree.getroot()
+
+          existing = {
+              r.attrib.get(
+                  "Include",
+                  ""
+              ).split(",")[0].strip().lower()
+
+              for g in xml.findall("ItemGroup")
+              for r in g.findall("Reference")
+          }
+
+          group = ET.SubElement(
+              xml,
+              "ItemGroup"
+          )
+
+          for name, path in sorted(
+              dlls.items()
+          ):
+
+              if name in existing:
+                  continue
+
+              ref = ET.SubElement(
+                  group,
+                  "Reference",
+                  {"Include": path.stem}
+              )
+
+              ET.SubElement(
+                  ref,
+                  "HintPath"
+              ).text = str(path)
+
+              ET.SubElement(
+                  ref,
+                  "Private"
+              ).text = "false"
+
+          ET.indent(
+              tree,
+              space="  "
+          )
+
+          tree.write(
+              project,
+              encoding="utf-8",
+              xml_declaration=True
+          )
+          PY
+
+          dotnet build \
+            "$PROJECT" \
+            -c Release \
+            --no-restore \
+            --verbosity minimal
+
+          test -s \
+            nocturne-src/src/bin/Release/net10.0/NocturneMenu.dll
+
+      - name: Inject Nocturne into Starlight
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+          from io import BytesIO
+
+          import zipfile
+          import shutil
+          import os
+
+          apk = Path(
+              "build/starlight.apk"
+          )
+
+          dll = Path(
+              "nocturne-src/src/bin/Release/net10.0/NocturneMenu.dll"
+          )
+
+          work = Path(
+              "build/apk"
+          )
+
+          runtime_dir = Path(
+              "build/runtime"
+          )
+
+          shutil.rmtree(
+              work,
+              ignore_errors=True
+          )
+
+          shutil.rmtree(
+              runtime_dir,
+              ignore_errors=True
+          )
+
+          work.mkdir(
+              parents=True
+          )
+
+          runtime_dir.mkdir(
+              parents=True
+          )
+
+          # Extract Starlight APK directly.
+          with zipfile.ZipFile(apk) as z:
+              z.extractall(work)
+
+          candidates = []
+
+          for p in work.rglob("*.zip"):
+
+              try:
+                  with zipfile.ZipFile(p) as z:
+                      names = z.namelist()
+
+                  if any(
+                      "bepinex" in n.lower()
+                      for n in names
+                  ):
+                      candidates.append(p)
+
+              except zipfile.BadZipFile:
+                  pass
+
+          preferred = [
+              p for p in candidates
+              if p.name.lower() == "bepinex-arm64.zip"
+          ]
+
+          runtime_zip = (
+              preferred[0]
+              if preferred
+              else (
+                  candidates[0]
+                  if candidates
+                  else None
+              )
+          )
+
+          if runtime_zip is None:
+              raise SystemExit(
+                  "No embedded Starlight BepInEx runtime "
+                  "archive was found. Refusing to fall "
+                  "back to FusionCore or Apktool."
+              )
+
+          print(
+              "Using Starlight runtime:",
+              runtime_zip.relative_to(work)
+          )
+
+          # Extract Starlight's actual BepInEx runtime.
+          with zipfile.ZipFile(runtime_zip) as z:
+              z.extractall(runtime_dir)
+
+          plugins = runtime_dir / "plugins"
+
+          plugins.mkdir(
+              parents=True,
+              exist_ok=True
+          )
+
+          # Inject only Nocturne.
+          shutil.copy2(
+              dll,
+              plugins / "NocturneMenu.dll"
+          )
+
+          # Repack the existing Starlight runtime.
+          tmp = runtime_zip.with_suffix(
+              ".patched.zip"
+          )
+
+          with zipfile.ZipFile(
+              tmp,
+              "w",
+              zipfile.ZIP_DEFLATED,
+              compresslevel=9
+          ) as z:
+
+              for p in sorted(
+                  runtime_dir.rglob("*")
+              ):
+
+                  if p.is_file():
+                      z.write(
+                          p,
+                          p.relative_to(
+                              runtime_dir
+                          ).as_posix()
+                      )
+
+          os.replace(
+              tmp,
+              runtime_zip
+          )
+
+          # Remove stale APK signature entries.
+          meta = work / "META-INF"
+
+          if meta.is_dir():
+
+              for p in meta.iterdir():
+
+                  if p.suffix.lower() in (
+                      ".rsa",
+                      ".dsa",
+                      ".ec",
+                      ".sf"
+                  ):
+                      p.unlink()
+
+          unsigned = Path(
+              "build/unsigned.apk"
+          )
+
+          # Repack the APK.
+          with zipfile.ZipFile(
+              unsigned,
+              "w",
+              zipfile.ZIP_DEFLATED,
+              compresslevel=6
+          ) as z:
+
+              for p in sorted(
+                  work.rglob("*")
+              ):
+
+                  if p.is_file():
+                      z.write(
+                          p,
+                          p.relative_to(
+                              work
+                          ).as_posix()
+                      )
+
+          # Verify Nocturne is actually inside Starlight.
+          with zipfile.ZipFile(unsigned) as z:
+
+              found = False
+
+              for name in z.namelist():
+
+                  if (
+                      name.lower().endswith(".zip")
+                      and "bepinex" in name.lower()
+                  ):
+
+                      with zipfile.ZipFile(
+                          BytesIO(
+                              z.read(name)
+                          )
+                      ) as runtime:
+
+                          if (
+                              "plugins/NocturneMenu.dll"
+                              in runtime.namelist()
+                          ):
+                              found = True
+
+                              print(
+                                  "Verified NocturneMenu.dll in",
+                                  name
+                              )
+
+                              break
+
+              if not found:
+                  raise SystemExit(
+                      "NocturneMenu.dll was not embedded "
+                      "in the Starlight runtime."
+                  )
+          PY
+
+      - name: Zipalign and Sign
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BT="$(
+            find "$ANDROID_HOME/build-tools" \
+              -maxdepth 1 \
+              -mindepth 1 |
+            sort -V |
+            tail -n 1
+          )"
+
+          "$BT/zipalign" \
+            -f -v 4 \
+            build/unsigned.apk \
+            "build/$APK_NAME"
+
+          keytool -genkeypair -v \
+            -keystore build/nocturne.keystore \
+            -storepass android \
+            -alias nocturne \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Nocturne,O=Nocturne,C=US"
+
+          "$BT/apksigner" sign \
+            --ks build/nocturne.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "build/$APK_NAME" \
+            "build/$APK_NAME"
+
+          "$BT/apksigner" verify \
+            --verbose \
+            "build/$APK_NAME"
+
+      - name: Final verification
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -s "build/$APK_NAME"
+
+          echo "Final APK:"
+          ls -lh "build/$APK_NAME"
+
+          echo
+          echo "SHA256:"
+          sha256sum "build/$APK_NAME"
+
+          echo
+          echo "SUCCESS:"
+          echo "Starlight 2.3.2 runtime + Nocturne"
+          echo "No FusionCore APK/runtime was used."
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-Starlight-2.3.2-APK
+          path: build/Nocturne-Starlight-2.3.2.apk
+          retention-days: 14
