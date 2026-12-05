@@ -27,6 +27,29 @@ jobs:
       - name: Checkout FusionCore
         uses: actions/checkout@v4
 
+      - name: Restore current FusionCore BootstrapActivity source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import urllib.request
+
+          path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
+          url = "https://raw.githubusercontent.com/All-Of-Us-Mods/FusionCore/main/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+          source = urllib.request.urlopen(url, timeout=60).read().decode("utf-8")
+          if "public class BootstrapActivity" not in source:
+              raise SystemExit("Downloaded BootstrapActivity is not valid Java")
+          source = source.replace("import android.os.Looper;", "import android.os.Looper;\nimport android.system.Os;", 1)
+          anchor = "        super.onCreate(savedInstanceState);\n"
+          if source.count(anchor) != 1:
+              raise SystemExit("Expected exactly one BootstrapActivity onCreate anchor")
+          inject = anchor + "        String appTemp = getCacheDir().getAbsolutePath();\n        Os.setenv(\"TMPDIR\", appTemp, true);\n        Os.setenv(\"TMP\", appTemp, true);\n        Os.setenv(\"TEMP\", appTemp, true);\n"
+          source = source.replace(anchor, inject, 1)
+          path.write_text(source, encoding="utf-8")
+          print("Restored current FusionCore BootstrapActivity and configured app-private TMPDIR/TMP/TEMP.")
+          PY
+
       - name: Extract supplied Android interop assemblies
         shell: bash
         run: |
@@ -737,7 +760,7 @@ jobs:
               "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1 and plugin.count("AddTracked<NocturneGoogleMergeLoginRunner>();") == 0,
               "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
               "Managed bridge reads same TMPDIR marker": 'Environment.GetEnvironmentVariable("TMPDIR")' in managed_bridge and '"nocturne-menu-toggle"' in managed_bridge,
-              "Bootstrap configures app-private TMPDIR": 'Os.setenv("TMPDIR"' in bootstrap,
+              "Bootstrap configures app-private TMPDIR": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap and 'Os.setenv("TMPDIR", path, true)' in bootstrap,
               "Harmony patches isolated per type": "_harmony.PatchAll(patchType);" in plugin and "Skipped incompatible Harmony patch type" in plugin,
           }
           for label, passed in checks.items():
