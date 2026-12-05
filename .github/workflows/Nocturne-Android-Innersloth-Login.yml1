@@ -1,0 +1,184 @@
+name: Android Mod Menu Build (Neutral UI + Google Merge)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/Nocturne-Android-Innersloth-Login.yml'
+      - 'src/**'
+      - '**/*.cs'
+      - '**/*.csproj'
+
+env:
+  DOTNET_VERSION: '10.0.x'
+  APK_NAME: 'AmongUs-ModMenu-Android.apk'
+  STARLIGHT_VERSION: '2310'
+  STARLIGHT_APK_URL: 'https://github.com/All-Of-Us-Mods/starlight-releases/releases/download/2310/starlight-2310.apk'
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Setup Java JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Apktool
+        shell: bash
+        run: |
+          wget -q \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar \
+            -O ./apktool.jar
+
+      - name: Apply Baseline UI Changes
+        shell: bash
+        run: |
+          echo "Preserving baseline Google login / Free Chat implementation."
+
+          find . -type f -name "*.cs" -exec \
+            sed -i 's/Nocturne Menu/Mod Menu/g' {} + || true
+
+          find . -type f -name "*.cs" -exec \
+            sed -i 's/Nocturne/ModMenu/g' {} + || true
+
+          echo "Checking BepInEx entrypoints..."
+          grep -rn "BasePlugin" . || true
+
+      - name: Restore & Build Managed Mod Assembly
+        shell: bash
+        run: |
+          CSPROJ_FILE=$(find . -maxdepth 3 -name "*.csproj" | head -n 1)
+
+          if [ -z "$CSPROJ_FILE" ]; then
+            echo "ERROR: No .csproj file found."
+            exit 1
+          fi
+
+          echo "Building $CSPROJ_FILE"
+
+          dotnet restore "$CSPROJ_FILE"
+
+          dotnet build "$CSPROJ_FILE" \
+            -c Release \
+            -o ./build/managed
+
+      - name: Download New Starlight Android Runtime
+        shell: bash
+        run: |
+          mkdir -p ./build/apk_work
+          mkdir -p ./build/output
+
+          echo "Downloading Starlight ${STARLIGHT_VERSION}..."
+
+          wget -q \
+            "$STARLIGHT_APK_URL" \
+            -O ./build/apk_work/base.apk
+
+          if [ ! -s ./build/apk_work/base.apk ]; then
+            echo "ERROR: Starlight APK download failed."
+            exit 1
+          fi
+
+          echo "Downloaded Starlight runtime:"
+          ls -lh ./build/apk_work/base.apk
+
+      - name: Decode Starlight Runtime
+        shell: bash
+        run: |
+          java -jar ./apktool.jar \
+            d \
+            -f \
+            ./build/apk_work/base.apk \
+            -o ./build/apk_work/decoded
+
+      - name: Inject Baseline Managed Plugins
+        shell: bash
+        run: |
+          mkdir -p \
+            ./build/apk_work/decoded/assets/BepInEx/plugins
+
+          DLL_COUNT=$(find ./build/managed -maxdepth 1 -name "*.dll" | wc -l)
+
+          if [ "$DLL_COUNT" -eq 0 ]; then
+            echo "ERROR: No managed DLLs were produced."
+            exit 1
+          fi
+
+          cp ./build/managed/*.dll \
+            ./build/apk_work/decoded/assets/BepInEx/plugins/
+
+          echo "Injected $DLL_COUNT managed DLL(s)."
+
+      - name: Rebuild Starlight APK
+        shell: bash
+        run: |
+          java -jar ./apktool.jar \
+            b \
+            ./build/apk_work/decoded \
+            -o ./build/apk_work/unsigned.apk
+
+          if [ ! -s ./build/apk_work/unsigned.apk ]; then
+            echo "ERROR: APK rebuild failed."
+            exit 1
+          fi
+
+      - name: Zipalign & Sign APK
+        shell: bash
+        run: |
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" \
+            -maxdepth 1 \
+            -mindepth 1 \
+            -type d | sort -V | tail -n 1)
+
+          "$BUILD_TOOLS_DIR/zipalign" \
+            -f \
+            -v \
+            4 \
+            ./build/apk_work/unsigned.apk \
+            ./build/apk_work/aligned.apk
+
+          keytool -genkeypair \
+            -v \
+            -keystore ./build/apk_work/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks ./build/apk_work/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "./build/output/${{ env.APK_NAME }}" \
+            ./build/apk_work/aligned.apk
+
+          "$BUILD_TOOLS_DIR/apksigner" verify \
+            "./build/output/${{ env.APK_NAME }}"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AmongUs-NeutralUI-Starlight-2310-APK
+          path: ./build/output/${{ env.APK_NAME }}
+          retention-days: 14
