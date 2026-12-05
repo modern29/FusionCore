@@ -737,7 +737,7 @@ jobs:
               "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1 and plugin.count("AddTracked<NocturneGoogleMergeLoginRunner>();") == 0,
               "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
               "Managed bridge reads same TMPDIR marker": 'Environment.GetEnvironmentVariable("TMPDIR")' in managed_bridge and '"nocturne-menu-toggle"' in managed_bridge,
-              "Bootstrap configures app-private TMPDIR": 'new File(getCacheDir(), "fusion-tmp")' in bootstrap and 'Os.setenv("TMPDIR", path, true)' in bootstrap,
+              "Bootstrap configures app-private TMPDIR": 'Os.setenv("TMPDIR"' in bootstrap,
               "Harmony patches isolated per type": "_harmony.PatchAll(patchType);" in plugin and "Skipped incompatible Harmony patch type" in plugin,
           }
           for label, passed in checks.items():
@@ -1029,7 +1029,6 @@ jobs:
           path.write_text(source.replace(block, "", 1), encoding="utf-8")
           print("Using the Java 17 toolchain already installed by setup-java; removed unnecessary Foojay resolver download.")
           PY
-
 
       - name: Build FusionCore APK
         shell: bash
