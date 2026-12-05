@@ -4,14 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       initial_mod:
-        description: "Mod menu option at launch (HydraMenu, EsylumMenu, SkyMenu, AuraMenu, MalumMenu, or None)"
+        description: "Mod menu option at launch (AuraMenu, HydraMenu, EsylumMenu, SkyMenu, MalumMenu)"
         required: false
-        default: "HydraMenu"
-        type: string
-      open_chooser_on_launch:
-        description: "Show mod loader open-menu prompt on startup (true/false)"
-        required: false
-        default: "true"
+        default: "AuraMenu"
         type: string
       android_abi:
         description: "Target Android ABI (arm64-v8a or armeabi-v7a)"
@@ -23,13 +18,23 @@ on:
         required: false
         default: "24"
         type: string
+      target_apk_url:
+        description: "Optional direct download URL to base target APK (leave blank to use repo target_apk/base.apk)"
+        required: false
+        default: ""
+        type: string
+      safe_mode:
+        description: "Set true to load libnocturne.so with hooks disabled (isolates crash vs stale IL2CPP offsets)"
+        required: false
+        default: "false"
+        type: string
   push:
     branches:
       - main
       - master
 
 jobs:
-  build-full-apk:
+  build-and-inject-apk:
     runs-on: ubuntu-latest
     env:
       ANDROID_NDK_LATEST_HOME: ${{ runner.os }}-android-ndk
@@ -51,23 +56,48 @@ jobs:
           ndk-api: ${{ github.event.inputs.api_level || '24' }}
           default: true
 
-      - name: Install Android SDK platform & build-tools
+      - name: Install Android SDK platform, build-tools & apktool
         shell: bash
         run: |
           set -euo pipefail
           API="${{ github.event.inputs.api_level || '24' }}"
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
-          mkdir -p "${SDK_ROOT}"
+          mkdir -p "${SDK_ROOT}" tools_bin
           yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --sdk_root="${SDK_ROOT}" \
             "platforms;android-${API}" \
             "build-tools;34.0.0"
 
-      - name: Locate CMake project & build libnocturne.so
+          curl -fsSL -o tools_bin/apktool.jar \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar"
+          cat << 'EOF' > tools_bin/apktool
+          #!/usr/bin/env bash
+          exec java -jar "$(dirname "$0")/apktool.jar" "$@"
+          EOF
+          chmod +x tools_bin/apktool
+
+      - name: Read selected initial_mod & safe_mode
+        id: menu_cfg
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHOSEN_MOD="${{ github.event.inputs.initial_mod || '' }}"
+          SAFE_MODE="${{ github.event.inputs.safe_mode || 'false' }}"
+          if [ -z "${CHOSEN_MOD}" ] && [ -f "nocturne_full_port/config/loader_options.env" ]; then
+            CHOSEN_MOD=$(grep -E '^INITIAL_MOD=' nocturne_full_port/config/loader_options.env | cut -d'=' -f2- | tr -d '\r\n' || true)
+          fi
+          CHOSEN_MOD="${CHOSEN_MOD:-AuraMenu}"
+          echo "chosen_mod=${CHOSEN_MOD}" >> "$GITHUB_OUTPUT"
+          echo "safe_mode=${SAFE_MODE}" >> "$GITHUB_OUTPUT"
+          echo "Selected launch menu: ${CHOSEN_MOD} | safe_mode=${SAFE_MODE}"
+
+      - name: Build libnocturne.so with selected menu & safe flag
         shell: bash
         run: |
           set -euo pipefail
           ABI="${{ github.event.inputs.android_abi || 'arm64-v8a' }}"
           API="${{ github.event.inputs.api_level || '24' }}"
+          CHOSEN_MOD="${{ steps.menu_cfg.outputs.chosen_mod }}"
+          SAFE_MODE="${{ steps.menu_cfg.outputs.safe_mode }}"
           TOOLCHAIN="${ANDROID_NDK_LATEST_HOME}/build/cmake/android.toolchain.cmake"
 
           if [ -f "nocturne_full_port/CMakeLists.txt" ]; then
@@ -75,79 +105,217 @@ jobs:
           elif [ -f "CMakeLists.txt" ]; then
             SRC_DIR="."
           else
-            echo "Error: CMakeLists.txt not found in nocturne_full_port/ or repository root."
+            echo "Error: CMakeLists.txt not found."
             exit 1
           fi
 
-          echo "Using CMake source directory: ${SRC_DIR}"
+          if [ -f "${SRC_DIR}/nocturne_jni_bridge.cpp" ] && ! grep -q "nocturne_jni_bridge.cpp" "${SRC_DIR}/CMakeLists.txt"; then
+            sed -i 's/add_library(\s*nocturne\s\+SHARED/add_library(nocturne SHARED nocturne_jni_bridge.cpp/' "${SRC_DIR}/CMakeLists.txt"
+          fi
+
+          SAFE_DEF=0
+          if [ "${SAFE_MODE}" = "true" ]; then
+            SAFE_DEF=1
+          fi
+
           cmake -S "${SRC_DIR}" \
             -B build_nocturne \
             -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" \
             -DANDROID_ABI="${ABI}" \
             -DANDROID_PLATFORM="android-${API}" \
-            -DANDROID_STL="c++_shared"
+            -DANDROID_STL="c++_shared" \
+            -DCMAKE_CXX_FLAGS="-DNOCTURNE_DEFAULT_MENU=\\\"${CHOSEN_MOD}\\\" -DNOCTURNE_SAFE_MODE=${SAFE_DEF}"
 
           cmake --build build_nocturne --parallel
-
           test -f "build_nocturne/libnocturne.so"
-          file "build_nocturne/libnocturne.so"
-          nm -D --defined-only "build_nocturne/libnocturne.so" | grep -E "Nocturne_|JNI_OnLoad" || true
 
-      - name: Assemble, zipalign, and sign full test APK
+      - name: Inject libnocturne.so & selected menu into target APK (or build fallback loader APK)
         shell: bash
         run: |
           set -euo pipefail
           ABI="${{ github.event.inputs.android_abi || 'arm64-v8a' }}"
           API="${{ github.event.inputs.api_level || '24' }}"
+          CHOSEN_MOD="${{ steps.menu_cfg.outputs.chosen_mod }}"
+          SAFE_MODE="${{ steps.menu_cfg.outputs.safe_mode }}"
+          APK_URL="${{ github.event.inputs.target_apk_url || '' }}"
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
           BUILD_TOOLS="${SDK_ROOT}/build-tools/34.0.0"
           ANDROID_JAR="${SDK_ROOT}/platforms/android-${API}/android.jar"
 
-          rm -rf apk_work apk_out
-          mkdir -p apk_work/lib/${ABI} apk_work/assets apk_out
+          rm -rf target_work apk_out java_classes
+          mkdir -p target_work apk_out
 
-          cp "build_nocturne/libnocturne.so" "apk_work/lib/${ABI}/"
-
-          LIBCXX_SO=$(find "${ANDROID_NDK_LATEST_HOME}" -path "*/${ABI}/libc++_shared.so" | head -n 1 || true)
-          if [ -n "${LIBCXX_SO}" ] && [ -f "${LIBCXX_SO}" ]; then
-            cp "${LIBCXX_SO}" "apk_work/lib/${ABI}/"
+          BASE_APK=""
+          if [ -n "${APK_URL}" ]; then
+            curl -fsSL -o target_work/base.apk "${APK_URL}"
+            BASE_APK="target_work/base.apk"
+          elif [ -f "target_apk/base.apk" ]; then
+            BASE_APK="target_work/base.apk"
           fi
 
-          cat << EOF > apk_work/assets/loader_options.env
-          INITIAL_MOD=${{ github.event.inputs.initial_mod || 'HydraMenu' }}
-          OPEN_CHOOSER_ON_LAUNCH=${{ github.event.inputs.open_chooser_on_launch || 'true' }}
+          LIBCXX_SO=$(find "${ANDROID_NDK_LATEST_HOME}" -path "*/${ABI}/libc++_shared.so" | head -n 1 || true)
+          if [ -z "${LIBCXX_SO}" ] || [ ! -f "${LIBCXX_SO}" ]; then
+            echo "Error: libc++_shared.so not found for ABI ${ABI}"
+            exit 1
+          fi
+
+          if [ -n "${BASE_APK}" ]; then
+            echo "Unpacking target APK: ${BASE_APK}"
+            ./tools_bin/apktool d -f -o target_work/unpacked "${BASE_APK}"
+
+            # Keep native ABIs aligned with target ABI so mixed/missing .so files do not crash linker
+            if [ -d "target_work/unpacked/lib" ]; then
+              for abi_dir in target_work/unpacked/lib/*; do
+                if [ -d "${abi_dir}" ] && [ "$(basename "${abi_dir}")" != "${ABI}" ]; then
+                  rm -rf "${abi_dir}"
+                fi
+              done
+            fi
+
+            mkdir -p "target_work/unpacked/lib/${ABI}" "target_work/unpacked/assets"
+            cp "build_nocturne/libnocturne.so" "target_work/unpacked/lib/${ABI}/"
+            cp "${LIBCXX_SO}" "target_work/unpacked/lib/${ABI}/"
+
+            cat << EOF > "target_work/unpacked/assets/loader_options.env"
+          INITIAL_MOD=${CHOSEN_MOD}
+          SELECTED_MENU=${CHOSEN_MOD}
+          SAFE_MODE=${SAFE_MODE}
+          OPEN_CHOOSER_ON_LAUNCH=false
           AVAILABLE_MENUS=HydraMenu,EsylumMenu,SkyMenu,AuraMenu,MalumMenu
           EOF
 
-          if [ -f "nocturne_full_port/config/nocturne_rva_overrides.cfg" ]; then
-            cp "nocturne_full_port/config/nocturne_rva_overrides.cfg" "apk_work/assets/"
-          elif [ -f "config/nocturne_rva_overrides.cfg" ]; then
-            cp "config/nocturne_rva_overrides.cfg" "apk_work/assets/"
-          else
-            echo "# Nocturne RVA Overrides" > "apk_work/assets/nocturne_rva_overrides.cfg"
-          fi
+            # Locate launcher activity from AndroidManifest.xml and safely inject System.loadLibrary("nocturne")
+            LAUNCHER_ACTIVITY=$(python3 - << 'PY'
+          import xml.etree.ElementTree as ET
+          tree = ET.parse("target_work/unpacked/AndroidManifest.xml")
+          root = tree.getroot()
+          pkg = root.attrib.get("package", "")
+          ns = {"android": "http://schemas.android.com/apk/res/android"}
+          for act in root.findall(".//activity", ns):
+              for intent in act.findall("./intent-filter", ns):
+                  actions = [a.attrib.get(f"{{{ns['android']}}}name") for a in intent.findall("./action", ns)]
+                  cats = [c.attrib.get(f"{{{ns['android']}}}name") for c in intent.findall("./category", ns)]
+                  if "android.intent.action.MAIN" in actions and "android.intent.category.LAUNCHER" in cats:
+                      name = act.attrib.get(f"{{{ns['android']}}}name", "")
+                      if name.startswith("."):
+                          name = pkg + name
+                      elif "." not in name and pkg:
+                          name = pkg + "." + name
+                      print(name.replace(".", "/"))
+                      raise SystemExit(0)
+          print("")
+          PY
+          )
 
-          cat << EOF > apk_work/AndroidManifest.xml
+            if [ -n "${LAUNCHER_ACTIVITY}" ]; then
+              SMALI_FILE=$(find target_work/unpacked -path "*/smali*/${LAUNCHER_ACTIVITY}.smali" | head -n 1 || true)
+              if [ -n "${SMALI_FILE}" ] && [ -f "${SMALI_FILE}" ]; then
+                echo "Patching ${SMALI_FILE} to load libnocturne.so"
+                python3 - "${SMALI_FILE}" << 'PY'
+          import sys
+
+          path = sys.argv[1]
+          with open(path, "r", encoding="utf-8") as f:
+              src = f.read()
+
+          load_snippet = (
+              '    const-string v0, "nocturne"\n'
+              '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
+          )
+
+          if 'const-string v0, "nocturne"' not in src:
+              marker = ".method static constructor <clinit>()V\n"
+              if marker in src:
+                  idx = src.index(marker) + len(marker)
+                  lines_after = src[idx:].splitlines(True)
+                  insert_pos = idx
+                  for line in lines_after:
+                      stripped = line.strip()
+                      if stripped.startswith(".locals") or stripped.startswith(".registers") or stripped.startswith(".prologue") or stripped.startswith(".line"):
+                          insert_pos += len(line)
+                      else:
+                          break
+                  src = src[:insert_pos] + load_snippet + src[insert_pos:]
+              else:
+                  lines = src.splitlines()
+                  clinit_block = [
+                      ".method static constructor <clinit>()V",
+                      "    .locals 1",
+                      "    .prologue",
+                      '    const-string v0, "nocturne"',
+                      "    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V",
+                      "    return-void",
+                      ".end method",
+                  ]
+                  inserted = False
+                  for i, line in enumerate(lines):
+                      if line.startswith(".super "):
+                          lines[i + 1 : i + 1] = clinit_block
+                          inserted = True
+                          break
+                  if not inserted:
+                      lines.extend(clinit_block)
+                  src = "\n".join(lines) + "\n"
+
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(src)
+          PY
+              fi
+            fi
+
+            ./tools_bin/apktool b --use-aapt2 -f -o apk_out/unpacked.apk target_work/unpacked
+          else
+            echo "No target APK provided; building standalone loader APK with chosen menu ${CHOSEN_MOD}"
+            mkdir -p target_work/apk_work/lib/${ABI} target_work/apk_work/assets java_classes
+            JAVA_SRC="nocturne_full_port/android_ui/MainActivity.java"
+            if [ ! -f "${JAVA_SRC}" ]; then
+              JAVA_SRC="android_ui/MainActivity.java"
+            fi
+            javac --release 11 -classpath "${ANDROID_JAR}" -d java_classes "${JAVA_SRC}"
+            "${BUILD_TOOLS}/d8" --lib "${ANDROID_JAR}" --output target_work/apk_work $(find java_classes -name "*.class")
+
+            cp "build_nocturne/libnocturne.so" "target_work/apk_work/lib/${ABI}/"
+            cp "${LIBCXX_SO}" "target_work/apk_work/lib/${ABI}/"
+
+            cat << EOF > target_work/apk_work/assets/loader_options.env
+          INITIAL_MOD=${CHOSEN_MOD}
+          SELECTED_MENU=${CHOSEN_MOD}
+          SAFE_MODE=${SAFE_MODE}
+          OPEN_CHOOSER_ON_LAUNCH=false
+          AVAILABLE_MENUS=HydraMenu,EsylumMenu,SkyMenu,AuraMenu,MalumMenu
+          EOF
+
+            cat << EOF > target_work/apk_work/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="com.nocturne.fullport"
-              android:versionCode="1"
-              android:versionName="1.0.0-full">
+              android:versionCode="4"
+              android:versionName="4.0.0-safe">
               <uses-sdk android:minSdkVersion="${API}" android:targetSdkVersion="${API}" />
               <application
                   android:label="Nocturne Full Loader"
                   android:extractNativeLibs="true"
-                  android:hasCode="false"
-                  android:debuggable="true" />
+                  android:hasCode="true"
+                  android:debuggable="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
           </manifest>
           EOF
 
-          "${BUILD_TOOLS}/aapt2" link \
-            --manifest apk_work/AndroidManifest.xml \
-            -I "${ANDROID_JAR}" \
-            -o apk_out/unpacked.apk
+            "${BUILD_TOOLS}/aapt2" link \
+              --manifest target_work/apk_work/AndroidManifest.xml \
+              -I "${ANDROID_JAR}" \
+              -o apk_out/unpacked.apk
 
-          (cd apk_work && zip -r -q "../apk_out/unpacked.apk" lib assets)
+            (cd target_work/apk_work && zip -r -q "../../apk_out/unpacked.apk" classes.dex lib assets)
+          fi
 
           keytool -genkeypair \
             -keystore apk_out/nocturne-debug.keystore \
@@ -170,7 +338,7 @@ jobs:
 
           "${BUILD_TOOLS}/apksigner" verify --verbose "apk_out/nocturne-full-${ABI}.apk"
 
-      - name: Upload full APK & build metadata artifact
+      - name: Upload injected APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: nocturne-full-apk-${{ github.event.inputs.android_abi || 'arm64-v8a' }}
