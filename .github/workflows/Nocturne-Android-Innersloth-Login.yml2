@@ -1,0 +1,277 @@
+name: Android Mod Menu Build (Neutral UI + Google Merge)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/Nocturne-Android-Innersloth-Login.yml'
+      - 'src/**'
+      - '**/*.cs'
+      - '**/*.csproj'
+
+env:
+  DOTNET_VERSION: '10.0.x'
+  APK_NAME: 'AmongUs-ModMenu-Android.apk'
+  STARLIGHT_VERSION: '2320'
+  STARLIGHT_APK_URL: 'https://github.com/All-Of-Us-Mods/starlight-releases/releases/download/2320/starlight-2320.apk'
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Setup Java JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Apktool
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          wget -q \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar \
+            -O apktool.jar
+
+          test -s apktool.jar
+
+      - name: Preserve Baseline Mod Source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Using supplied known-good baseline."
+          echo "Google login / Free Chat implementation is NOT replaced."
+
+          grep -Rni "Google" src --include="*.cs" || true
+          grep -Rni "FreeChat" src --include="*.cs" || true
+          grep -Rni "Innersloth" src --include="*.cs" || true
+
+      - name: Build Managed Mod Assembly
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CSPROJ_FILE="$(find . -maxdepth 4 -name '*.csproj' -print -quit)"
+
+          if [ -z "$CSPROJ_FILE" ]; then
+            echo "ERROR: No .csproj found."
+            exit 1
+          fi
+
+          echo "Using baseline project: $CSPROJ_FILE"
+
+          dotnet restore "$CSPROJ_FILE"
+
+          dotnet build "$CSPROJ_FILE" \
+            --configuration Release \
+            --no-restore \
+            --output ./build/managed
+
+          echo "Managed build output:"
+          find ./build/managed -maxdepth 1 -type f -name '*.dll' -print
+
+          if ! find ./build/managed -maxdepth 1 -type f -name '*.dll' | grep -q .; then
+            echo "ERROR: No managed DLL was produced."
+            exit 1
+          fi
+
+      - name: Download Current Starlight 2.3.2 Runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p ./build/apk_work
+          mkdir -p ./build/output
+
+          echo "Downloading Starlight ${STARLIGHT_VERSION}..."
+
+          wget -q \
+            "$STARLIGHT_APK_URL" \
+            -O ./build/apk_work/starlight.apk
+
+          test -s ./build/apk_work/starlight.apk
+
+          echo "Starlight runtime downloaded:"
+          ls -lh ./build/apk_work/starlight.apk
+
+      - name: Verify Starlight APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unzip -t ./build/apk_work/starlight.apk >/dev/null
+
+          echo "Starlight APK archive is valid."
+
+      - name: Decode Starlight Runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          java -jar apktool.jar \
+            d \
+            --force \
+            ./build/apk_work/starlight.apk \
+            --output ./build/apk_work/decoded
+
+          test -d ./build/apk_work/decoded
+
+      - name: Inject Baseline Managed Plugins
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PLUGIN_DIR="./build/apk_work/decoded/assets/BepInEx/plugins"
+
+          mkdir -p "$PLUGIN_DIR"
+
+          find ./build/managed \
+            -maxdepth 1 \
+            -type f \
+            -name '*.dll' \
+            -exec cp -f {} "$PLUGIN_DIR/" \;
+
+          echo "Injected managed assemblies:"
+          find "$PLUGIN_DIR" -maxdepth 1 -type f -name '*.dll' -print
+
+      - name: Verify Baseline Login Assembly
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking injected assemblies for login/chat implementation..."
+
+          find ./build/apk_work/decoded/assets/BepInEx/plugins \
+            -maxdepth 1 \
+            -type f \
+            -name '*.dll' \
+            -print
+
+          if ! find ./build/apk_work/decoded/assets/BepInEx/plugins \
+              -maxdepth 1 \
+              -type f \
+              -name '*.dll' | grep -q .; then
+            echo "ERROR: No plugin DLLs were injected."
+            exit 1
+          fi
+
+      - name: Rebuild Starlight APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          java -jar apktool.jar \
+            b \
+            ./build/apk_work/decoded \
+            --output ./build/apk_work/unsigned.apk
+
+          test -s ./build/apk_work/unsigned.apk
+
+      - name: Zipalign APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BUILD_TOOLS_DIR="$(
+            find "$ANDROID_HOME/build-tools" \
+              -mindepth 1 \
+              -maxdepth 1 \
+              -type d \
+              | sort -V \
+              | tail -n 1
+          )"
+
+          test -x "$BUILD_TOOLS_DIR/zipalign"
+
+          "$BUILD_TOOLS_DIR/zipalign" \
+            -f \
+            4 \
+            ./build/apk_work/unsigned.apk \
+            ./build/apk_work/aligned.apk
+
+          test -s ./build/apk_work/aligned.apk
+
+      - name: Generate Signing Key
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          keytool -genkeypair \
+            -v \
+            -keystore ./build/apk_work/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Sign APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BUILD_TOOLS_DIR="$(
+            find "$ANDROID_HOME/build-tools" \
+              -mindepth 1 \
+              -maxdepth 1 \
+              -type d \
+              | sort -V \
+              | tail -n 1
+          )"
+
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks ./build/apk_work/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "./build/output/${{ env.APK_NAME }}" \
+            ./build/apk_work/aligned.apk
+
+      - name: Verify Final APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BUILD_TOOLS_DIR="$(
+            find "$ANDROID_HOME/build-tools" \
+              -mindepth 1 \
+              -maxdepth 1 \
+              -type d \
+              | sort -V \
+              | tail -n 1
+          )"
+
+          "$BUILD_TOOLS_DIR/apksigner" verify \
+            --verbose \
+            "./build/output/${{ env.APK_NAME }}"
+
+          test -s "./build/output/${{ env.APK_NAME }}"
+
+          echo "FINAL APK:"
+          ls -lh "./build/output/${{ env.APK_NAME }}"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AmongUs-Starlight-2320-Baseline-APK
+          path: ./build/output/${{ env.APK_NAME }}
+          retention-days: 14
