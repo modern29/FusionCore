@@ -44,7 +44,7 @@ jobs:
           anchor = "        super.onCreate(savedInstanceState);\n"
           if source.count(anchor) != 1:
               raise SystemExit("Expected exactly one BootstrapActivity onCreate anchor")
-          inject = anchor + "        String appTemp = getCacheDir().getAbsolutePath();\n        Os.setenv(\"TMPDIR\", appTemp, true);\n        Os.setenv(\"TMP\", appTemp, true);\n        Os.setenv(\"TEMP\", appTemp, true);\n"
+          inject = anchor + "        File appTempDir = new File(getCacheDir(), \"fusion-tmp\");\n        if (!appTempDir.exists() && !appTempDir.mkdirs()) {\n            throw new IllegalStateException(\"Unable to create app-private FusionCore temp directory\");\n        }\n        String path = appTempDir.getAbsolutePath();\n        Os.setenv(\"TMPDIR\", path, true);\n        Os.setenv(\"TMP\", path, true);\n        Os.setenv(\"TEMP\", path, true);\n"
           source = source.replace(anchor, inject, 1)
           path.write_text(source, encoding="utf-8")
           print("Restored current FusionCore BootstrapActivity and configured app-private TMPDIR/TMP/TEMP.")
