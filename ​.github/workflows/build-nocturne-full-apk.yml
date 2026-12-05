@@ -1,0 +1,179 @@
+name: Build Nocturne Full Test APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      initial_mod:
+        description: "Mod menu option at launch (HydraMenu, EsylumMenu, SkyMenu, AuraMenu, MalumMenu, or None)"
+        required: false
+        default: "HydraMenu"
+        type: string
+      open_chooser_on_launch:
+        description: "Show mod loader open-menu prompt on startup (true/false)"
+        required: false
+        default: "true"
+        type: string
+      android_abi:
+        description: "Target Android ABI (arm64-v8a or armeabi-v7a)"
+        required: false
+        default: "arm64-v8a"
+        type: string
+      api_level:
+        description: "Android NDK / SDK API level"
+        required: false
+        default: "24"
+        type: string
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-full-apk:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_NDK_LATEST_HOME: ${{ runner.os }}-android-ndk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-ndk@v3
+        with:
+          abi: ${{ github.event.inputs.android_abi || 'arm64-v8a' }}
+          ndk-api: ${{ github.event.inputs.api_level || '24' }}
+          default: true
+
+      - name: Install Android SDK platform & build-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          API="${{ github.event.inputs.api_level || '24' }}"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+          mkdir -p "${SDK_ROOT}"
+          yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --sdk_root="${SDK_ROOT}" \
+            "platforms;android-${API}" \
+            "build-tools;34.0.0"
+
+      - name: Locate CMake project & build libnocturne.so
+        shell: bash
+        run: |
+          set -euo pipefail
+          ABI="${{ github.event.inputs.android_abi || 'arm64-v8a' }}"
+          API="${{ github.event.inputs.api_level || '24' }}"
+          TOOLCHAIN="${ANDROID_NDK_LATEST_HOME}/build/cmake/android.toolchain.cmake"
+
+          if [ -f "nocturne_full_port/CMakeLists.txt" ]; then
+            SRC_DIR="nocturne_full_port"
+          elif [ -f "CMakeLists.txt" ]; then
+            SRC_DIR="."
+          else
+            echo "Error: CMakeLists.txt not found in nocturne_full_port/ or repository root."
+            exit 1
+          fi
+
+          echo "Using CMake source directory: ${SRC_DIR}"
+          cmake -S "${SRC_DIR}" \
+            -B build_nocturne \
+            -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" \
+            -DANDROID_ABI="${ABI}" \
+            -DANDROID_PLATFORM="android-${API}" \
+            -DANDROID_STL="c++_shared"
+
+          cmake --build build_nocturne --parallel
+
+          test -f "build_nocturne/libnocturne.so"
+          file "build_nocturne/libnocturne.so"
+          nm -D --defined-only "build_nocturne/libnocturne.so" | grep -E "Nocturne_|JNI_OnLoad" || true
+
+      - name: Assemble, zipalign, and sign full test APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ABI="${{ github.event.inputs.android_abi || 'arm64-v8a' }}"
+          API="${{ github.event.inputs.api_level || '24' }}"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+          BUILD_TOOLS="${SDK_ROOT}/build-tools/34.0.0"
+          ANDROID_JAR="${SDK_ROOT}/platforms/android-${API}/android.jar"
+
+          rm -rf apk_work apk_out
+          mkdir -p apk_work/lib/${ABI} apk_work/assets apk_out
+
+          cp "build_nocturne/libnocturne.so" "apk_work/lib/${ABI}/"
+
+          LIBCXX_SO=$(find "${ANDROID_NDK_LATEST_HOME}" -path "*/${ABI}/libc++_shared.so" | head -n 1 || true)
+          if [ -n "${LIBCXX_SO}" ] && [ -f "${LIBCXX_SO}" ]; then
+            cp "${LIBCXX_SO}" "apk_work/lib/${ABI}/"
+          fi
+
+          cat << EOF > apk_work/assets/loader_options.env
+          INITIAL_MOD=${{ github.event.inputs.initial_mod || 'HydraMenu' }}
+          OPEN_CHOOSER_ON_LAUNCH=${{ github.event.inputs.open_chooser_on_launch || 'true' }}
+          AVAILABLE_MENUS=HydraMenu,EsylumMenu,SkyMenu,AuraMenu,MalumMenu
+          EOF
+
+          if [ -f "nocturne_full_port/config/nocturne_rva_overrides.cfg" ]; then
+            cp "nocturne_full_port/config/nocturne_rva_overrides.cfg" "apk_work/assets/"
+          elif [ -f "config/nocturne_rva_overrides.cfg" ]; then
+            cp "config/nocturne_rva_overrides.cfg" "apk_work/assets/"
+          else
+            echo "# Nocturne RVA Overrides" > "apk_work/assets/nocturne_rva_overrides.cfg"
+          fi
+
+          cat << EOF > apk_work/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.nocturne.fullport"
+              android:versionCode="1"
+              android:versionName="1.0.0-full">
+              <uses-sdk android:minSdkVersion="${API}" android:targetSdkVersion="${API}" />
+              <application
+                  android:label="Nocturne Full Loader"
+                  android:extractNativeLibs="true"
+                  android:hasCode="false"
+                  android:debuggable="true" />
+          </manifest>
+          EOF
+
+          "${BUILD_TOOLS}/aapt2" link \
+            --manifest apk_work/AndroidManifest.xml \
+            -I "${ANDROID_JAR}" \
+            -o apk_out/unpacked.apk
+
+          (cd apk_work && zip -r -q "../apk_out/unpacked.apk" lib assets)
+
+          keytool -genkeypair \
+            -keystore apk_out/nocturne-debug.keystore \
+            -storepass nocturne123 \
+            -keypass nocturne123 \
+            -alias nocturne_key \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Nocturne Full,OU=Android,O=Nocturne,L=Dearborn,S=MI,C=US"
+
+          "${BUILD_TOOLS}/zipalign" -f -p 4 "apk_out/unpacked.apk" "apk_out/aligned.apk"
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks "apk_out/nocturne-debug.keystore" \
+            --ks-pass pass:nocturne123 \
+            --key-pass pass:nocturne123 \
+            --ks-key-alias nocturne_key \
+            --out "apk_out/nocturne-full-${ABI}.apk" \
+            "apk_out/aligned.apk"
+
+          "${BUILD_TOOLS}/apksigner" verify --verbose "apk_out/nocturne-full-${ABI}.apk"
+
+      - name: Upload full APK & build metadata artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nocturne-full-apk-${{ github.event.inputs.android_abi || 'arm64-v8a' }}
+          path: |
+            apk_out/nocturne-full-${{ github.event.inputs.android_abi || 'arm64-v8a' }}.apk
+            build_nocturne/libnocturne.so
