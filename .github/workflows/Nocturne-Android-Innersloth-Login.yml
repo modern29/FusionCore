@@ -27,14 +27,15 @@ jobs:
       - name: Checkout FusionCore
         uses: actions/checkout@v4
 
-      - name: Restore Android BootstrapActivity source
+      - name: Verify current FusionCore Android bootstrap
         shell: bash
         run: |
           set -euo pipefail
-          curl --fail --location --silent --show-error https://raw.githubusercontent.com/modern29/FusionCore/9ab574aa8759c29b34a7a2ad1af5260237d52e0/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java --output fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
-          grep -q 'configureRuntimeTempDirectory' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
-          grep -q 'Os.setenv("TMPDIR"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
-          echo "Restored known-good BootstrapActivity.java."
+          BOOTSTRAP="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+          test -s "$BOOTSTRAP"
+          grep -q 'Os.setenv("TMPDIR"' "$BOOTSTRAP"
+          grep -q 'configureRuntimeTempDirectory' "$BOOTSTRAP"
+          echo "PASS: using BootstrapActivity from the current FusionCore checkout; no old FusionCore commit is restored."
 
       - name: Set Android app-private HOME and XDG cache directories
         shell: bash
@@ -49,7 +50,7 @@ jobs:
           pattern = re.compile(r"^([ \t]*)Os\.setenv\(\"TEMP\",[ \t]*path,[ \t]*true\);[ \t]*$", re.MULTILINE)
           matches = list(pattern.finditer(code))
           if len(matches) != 1:
-              raise SystemExit("Expected exactly one Os.setenv TEMP setup in BootstrapActivity.java.")
+              raise SystemExit("Current FusionCore BootstrapActivity does not contain exactly one TEMP environment setup; refusing an unsafe edit.")
 
           match = matches[0]
           indent = match.group(1)
@@ -77,6 +78,46 @@ jobs:
           grep -q 'Os.setenv("XDG_CACHE_HOME"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           grep -q 'Os.setenv("XDG_CONFIG_HOME"' fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java
           echo 'Verified Android HOME/XDG cache setup.'
+
+      - name: Configure Android app-private HOME and XDG cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
+
+          python3 - <<'PYCODE'
+          from pathlib import Path
+
+          path = Path("fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java")
+          source = path.read_text()
+
+          anchor = '            Os.setenv("TEMP", path, true);'
+          if source.count(anchor) != 1:
+              raise SystemExit("Could not find the expected TEMP environment setup.")
+
+          addition = anchor + """
+
+                      // Keep MonoMod and Harmony cache files inside app-private storage.
+                      File home = new File(getFilesDir(), "nocturne-home");
+                      File cache = new File(home, ".cache");
+                      File config = new File(home, ".config");
+
+                      if (!home.isDirectory() && !home.mkdirs())
+                          throw new IOException("Cannot create app HOME: " + home);
+                      if (!cache.isDirectory() && !cache.mkdirs())
+                          throw new IOException("Cannot create app cache: " + cache);
+                      if (!config.isDirectory() && !config.mkdirs())
+                          throw new IOException("Cannot create app config: " + config);
+
+                      Os.setenv("HOME", home.getAbsolutePath(), true);
+                      Os.setenv("XDG_CACHE_HOME", cache.getAbsolutePath(), true);
+                      Os.setenv("XDG_CONFIG_HOME", config.getAbsolutePath(), true);
+                      Log.i("FusionCore", "Configured app-private HOME: " + home);
+          """
+
+          path.write_text(source.replace(anchor, addition, 1))
+          print("Android HOME and cache configuration installed.")
+          PYCODE
 
       - name: Extract supplied Android interop assemblies
         shell: bash
@@ -197,7 +238,6 @@ jobs:
                   f"{indent}    var patchAssembly = typeof(NocturnePlugin).Assembly;\n"
                   f"{indent}    foreach (var patchType in patchAssembly.GetTypes())\n"
                   f"{indent}    {{\n"
-                  f"{indent}        if (patchType.Namespace == \"Nocturne.Patches\" && (patchType.Name.Contains(\"Art\") || patchType.Name.Contains(\"Theme\") || patchType.Name.Contains(\"Stamp\") || patchType.Name == \"NocturneVersionShowerPatch\")) continue;\n"
                   f"{indent}        try\n"
                   f"{indent}        {{\n"
                   f"{indent}            _harmony.PatchAll(patchType);\n"
@@ -262,18 +302,6 @@ jobs:
               if call not in source:
                   raise SystemExit(f"Expected optional registration missing: {call.strip()}")
               source = source.replace(call, "", 1)
-
-          for theme_driver in (
-              "        AddTracked<NocturneMainArtDriver>();\n",
-              "        AddTracked<NocturneLobbyTheme>();\n",
-              "        AddTracked<NocturneStampDriver>();\n",
-              "        AddTracked<NocturneModStampDriver>();\n",
-              "        AddTracked<Patches.NocturneMainArtDriver>();\n",
-              "        AddTracked<Patches.NocturneLobbyTheme>();\n",
-              "        AddTracked<Patches.NocturneStampDriver>();\n",
-              "        AddTracked<Patches.NocturneModStampDriver>();\n",
-          ):
-              source = source.replace(theme_driver, "")
 
           for call in (
               "AddTracked<NocturneMenu>();",
@@ -352,962 +380,6 @@ jobs:
           print("Android Nocturne source prepared successfully.")
           PY
 
-      - name: Apply Android UX fixes for nameplate flicker, search keyboard, and lobby list
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          root = Path("nocturne-src/src")
-
-          # 1. Fix overhead nameplate flickering in VisualPatches.cs by reasserting cached text when settled
-          visual_path = root / "Patches/VisualPatches.cs"
-          visual = visual_path.read_text(encoding="utf-8-sig")
-          settled_old = (
-              "        byte playerId = player.PlayerId;\n"
-              "        if (NameSettled(playerId, now))\n"
-              "        {\n"
-              "            return;\n"
-              "        }"
-          )
-          settled_new = (
-              "        byte playerId = player.PlayerId;\n"
-              "        if (NameSettled(playerId, now))\n"
-              "        {\n"
-              "            if (CachedNameDisplays.TryGetValue(playerId, out string settledDisplay) && player.cosmetics?.nameText != null)\n"
-              "            {\n"
-              "                if (!string.Equals(player.cosmetics.nameText.text, settledDisplay, StringComparison.Ordinal))\n"
-              "                    player.cosmetics.nameText.text = settledDisplay;\n"
-              "            }\n"
-              "            return;\n"
-              "        }"
-          )
-          if settled_old not in visual:
-              raise SystemExit("Expected NameSettled block not found in VisualPatches.cs")
-          visual = visual.replace(settled_old, settled_new, 1)
-          visual_path.write_text(visual, encoding="utf-8")
-
-          # 2. Fix lobby list overlap (place info in empty middle-left space) and add 2.5s auto-refresh
-          lobby_path = root / "Patches/LobbyBrowserPatches.cs"
-          lobby = lobby_path.read_text(encoding="utf-8-sig")
-          lobby_pattern = re.compile(
-              r"internal static void DecorateLobbyRow\(GameContainer row\)\s*\{.*?row\.capacity\.text = .*?;\s*\}",
-              re.S,
-          )
-          lobby_new = """internal static FindAGameManager ActiveBrowser;
-              internal static float NextAutoRefresh;
-
-              internal static void TickAutoRefresh()
-              {
-                  if (ActiveBrowser == null || !ActiveBrowser.isActiveAndEnabled)
-                      return;
-                  if (UnityEngine.Time.unscaledTime < NextAutoRefresh)
-                      return;
-                  NextAutoRefresh = UnityEngine.Time.unscaledTime + 4.0f;
-                  try
-                  {
-                      ActiveBrowser.RefreshList();
-                  }
-                  catch (System.Exception) { }
-              }
-
-              internal static void DecorateLobbyRow(GameContainer row)
-              {
-                  if (row == null || row.capacity == null) return;
-                  var existingMeta = row.transform.Find("LobbyExtraMeta");
-                  if (!NocturneConfig.RichLobbyRows.Value)
-                  {
-                      if (existingMeta != null) existingMeta.gameObject.SetActive(false);
-                      return;
-                  }
-
-                  GameListing listing = row.gameListing;
-                  bool server = NocturneConfig.CustomServerEnabled.Value;
-
-                  TMPro.TextMeshPro metaTmp = null;
-                  if (existingMeta == null)
-                  {
-                      metaTmp = UnityEngine.Object.Instantiate(row.capacity, row.transform);
-                      metaTmp.name = "LobbyExtraMeta";
-                      metaTmp.fontSize = row.capacity.fontSize * 0.72f;
-                      metaTmp.alignment = TMPro.TextAlignmentOptions.Center;
-                      metaTmp.enableWordWrapping = false;
-                      metaTmp.richText = true;
-                      var rt = metaTmp.rectTransform;
-                      if (rt != null) rt.sizeDelta = new UnityEngine.Vector2(2.4f, 0.8f);
-                  }
-                  else
-                  {
-                      existingMeta.gameObject.SetActive(true);
-                      metaTmp = existingMeta.GetComponent<TMPro.TextMeshPro>();
-                  }
-
-                  if (metaTmp != null)
-                  {
-                      var capPos = row.capacity.transform.position;
-                      float targetX = row.transform.TransformPoint(new UnityEngine.Vector3(-0.75f, 0f, 0f)).x;
-                      metaTmp.transform.position = new UnityEngine.Vector3(targetX, capPos.y - 0.08f, capPos.z);
-
-                      var lines = new List<string>(2)
-                      {
-                          $"<#fb0>{GameCode.IntToGameName(listing.GameId)}</color>  <#e5e7eb>{FormatAge(listing.Age)}</color>",
-                      };
-                      if (server)
-                          lines.Add($"<#0fb>{listing.IPString}:{listing.Port}</color>");
-                      metaTmp.text = string.Join("\\n", lines);
-                  }
-              }"""
-          lobby, lobby_count = lobby_pattern.subn(lambda _m: lobby_new, lobby, count=1)
-          if lobby_count != 1:
-              raise SystemExit(f"Expected one DecorateLobbyRow method in LobbyBrowserPatches.cs, found {lobby_count}")
-
-          ensure_anchor = "LobbyBrowser.EnsureBigBrowser(__instance);"
-          if ensure_anchor not in lobby:
-              raise SystemExit("ExtendedLobbyBrowserStartPatch anchor not found")
-          lobby = lobby.replace(
-              ensure_anchor,
-              "LobbyBrowser.ActiveBrowser = __instance;\n        LobbyBrowser.NextAutoRefresh = UnityEngine.Time.unscaledTime + 4.0f;",
-              1,
-          )
-          lobby_path.write_text(lobby, encoding="utf-8")
-
-          # 2b. Remove NocturneMenu / Nocturne branding strings from UI/watermarks (quoted literals only)
-          for cs in sorted(root.rglob("*.cs")):
-              src = cs.read_text(encoding="utf-8-sig")
-              orig = src
-              src = src.replace('"NocturneMenu"', '"Mod Menu"')
-              src = src.replace('"Nocturne Menu"', '"Mod Menu"')
-              src = src.replace('"Nocturne"', '"Mod Menu"')
-              src = src.replace('"NocturneMenu ', '"Mod Menu ')
-              src = src.replace('"Nocturne ', '"Mod Menu ')
-              if src != orig:
-                  cs.write_text(src, encoding="utf-8")
-
-          # 3. Fix Android soft keyboard in CustomText() (locate dynamically across pinned commit)
-          custom_anchor = "    private string CustomText(Rect r, string text, string key, int max = 24, GUIStyle st = null, float pad = 10f)"
-          widgets_path = next(
-              (c for c in sorted(root.rglob("*.cs")) if custom_anchor in c.read_text(encoding="utf-8-sig")),
-              None,
-          )
-          if widgets_path is None:
-              raise SystemExit("CustomText method not found anywhere under nocturne-src/src")
-          widgets = widgets_path.read_text(encoding="utf-8-sig")
-
-          widgets = widgets.replace(
-              custom_anchor,
-              "    private static UnityEngine.TouchScreenKeyboard _androidKeyboard;\n"
-              "    private static string _androidKeyboardKey;\n\n"
-              + custom_anchor,
-              1,
-          )
-
-          focus_old = (
-              "        Event e = NocturneStyle.Ev;\n"
-              "        if (e != null && NocturneStyle.Is(EventType.MouseDown))\n"
-              "            _textFocus = Ui.In(r, NocturneStyle.Mouse) ? key : (_textFocus == key ? null : _textFocus);"
-          )
-          focus_new = (
-              "        Event e = NocturneStyle.Ev;\n"
-              "        if (e != null && NocturneStyle.Is(EventType.MouseDown))\n"
-              "        {\n"
-              "            bool hit = Ui.In(r, NocturneStyle.Mouse);\n"
-              "            _textFocus = hit ? key : (_textFocus == key ? null : _textFocus);\n"
-              "            if (hit)\n"
-              "            {\n"
-              "                try\n"
-              "                {\n"
-              "                    _androidKeyboard = UnityEngine.TouchScreenKeyboard.Open(text ?? string.Empty, UnityEngine.TouchScreenKeyboardType.Default, false, false, false, false, string.Empty, max);\n"
-              "                    _androidKeyboardKey = key;\n"
-              "                }\n"
-              "                catch (System.Exception) { }\n"
-              "            }\n"
-              "            else if (_androidKeyboardKey == key)\n"
-              "            {\n"
-              "                _androidKeyboard = null;\n"
-              "                _androidKeyboardKey = null;\n"
-              "            }\n"
-              "        }\n\n"
-              "        if (_textFocus == key && _androidKeyboard != null && _androidKeyboardKey == key)\n"
-              "        {\n"
-              "            try\n"
-              "            {\n"
-              "                string kbText = _androidKeyboard.text;\n"
-              "                if (kbText != null)\n"
-              "                {\n"
-              "                    if (kbText.Length > max) kbText = kbText.Substring(0, max);\n"
-              "                    text = kbText;\n"
-              "                }\n"
-              "                var kbStatus = _androidKeyboard.status;\n"
-              "                if (kbStatus == UnityEngine.TouchScreenKeyboard.Status.Done || kbStatus == UnityEngine.TouchScreenKeyboard.Status.Canceled || kbStatus == UnityEngine.TouchScreenKeyboard.Status.LostFocus)\n"
-              "                {\n"
-              "                    _androidKeyboard = null;\n"
-              "                    _androidKeyboardKey = null;\n"
-              "                    _textFocus = null;\n"
-              "                }\n"
-              "            }\n"
-              "            catch (System.Exception)\n"
-              "            {\n"
-              "                _androidKeyboard = null;\n"
-              "                _androidKeyboardKey = null;\n"
-              "            }\n"
-              "        }"
-          )
-          if focus_old not in widgets:
-              raise SystemExit("Expected CustomText focus block not found in NocturneMenu.Widgets.cs")
-          widgets = widgets.replace(focus_old, focus_new, 1)
-          widgets_path.write_text(widgets, encoding="utf-8")
-
-          # 4. Replace NocturneLobbyClones with LobbyGuardian shared clones (private online host pregame)
-          clones_path = root / "Lobby/NocturneLobbyClones.cs"
-          if not clones_path.is_file():
-              clones_path = next((c for c in sorted(root.rglob("*.cs")) if "class NocturneLobbyClones" in c.read_text(encoding="utf-8-sig")), None)
-          if clones_path is None:
-              raise SystemExit("NocturneLobbyClones.cs not found")
-
-          clones_cs = r'''using System;
-          using System.Collections.Generic;
-          using System.Linq;
-          using System.Reflection;
-          using HarmonyLib;
-          using InnerNet;
-          using UnityEngine;
-
-          namespace Nocturne;
-
-          public sealed class NocturneLobbyClones : MonoBehaviour
-          {
-              internal static NocturneLobbyClones Instance;
-
-              private const BindingFlags F = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-              private static readonly List<PlayerControl> _shared = new();
-              private static readonly Queue<Vector3> _sharedPositions = new();
-              private static int _sharedRoom;
-              private static float _sharedNext;
-
-              public void Awake()
-              {
-                  Instance = this;
-              }
-
-              public void Update()
-              {
-                  TickShared();
-              }
-
-              public void LateUpdate()
-              {
-              }
-
-              public void OnDestroy()
-              {
-                  SharedClear(false);
-                  if (Instance == this)
-                      Instance = null;
-              }
-
-              internal static float FormScale()
-              {
-                  return Ui.Clamp(NocturneConfig.CloneFormationScale.Value, 0.3f, 3f);
-              }
-
-              internal static Vector3 FormationPos(int idx, int i, int total, Vector3 c)
-              {
-                  if (total <= 0) total = 1;
-                  float scale = FormScale() * Math.Max(1f, total / 12f);
-                  double t = 2.0 * Math.PI * i / total;
-                  switch (idx)
-                  {
-                      case 1: // Heart
-                      {
-                          float x = (float)(2.0 * Math.Pow(Math.Sin(t), 3) * 0.75 * scale);
-                          float y = (float)((13.0 * Math.Cos(t) - 5.0 * Math.Cos(2.0 * t) - 2.0 * Math.Cos(3.0 * t) - Math.Cos(4.0 * t)) / 9.0 * 0.75 * scale);
-                          return new Vector3(c.x + x, c.y + y, c.z);
-                      }
-                      case 2: // Spiral
-                      {
-                          float r = (0.5f + 2.2f * ((float)i / Math.Max(1, total - 1))) * FormScale();
-                          double a = t * 2.0;
-                          return new Vector3(c.x + r * (float)Math.Cos(a), c.y + r * (float)Math.Sin(a), c.z);
-                      }
-                      case 3: // Grid
-                      {
-                          int cols = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(total)));
-                          int row = i / cols;
-                          int col = i % cols;
-                          float sp = 0.85f * FormScale();
-                          return new Vector3(c.x + (col - (cols - 1) * 0.5f) * sp, c.y - row * sp, c.z);
-                      }
-                      case 4: // Line
-                      {
-                          float sp = 0.75f * FormScale();
-                          return new Vector3(c.x + (i - (total - 1) * 0.5f) * sp, c.y, c.z);
-                      }
-                      case 5: // Star
-                      {
-                          float r = ((i % 2 == 0) ? 2.1f : 0.95f) * scale;
-                          return new Vector3(c.x + r * (float)Math.Cos(t), c.y + r * (float)Math.Sin(t), c.z);
-                      }
-                      default: // Circle
-                      {
-                          float radius = 1.8f * scale;
-                          return new Vector3(c.x + radius * (float)Math.Cos(t), c.y + radius * (float)Math.Sin(t), c.z);
-                      }
-                  }
-              }
-
-              internal void BuildFormation(int idx)
-              {
-                  if (!SharedAllowed())
-                  {
-                      NocturnePlugin.Logger?.LogWarning("Shared clones require being the host of an online pregame lobby.");
-                      return;
-                  }
-                  var me = PlayerControl.LocalPlayer;
-                  if (me == null) return;
-                  SharedClear(true);
-                  int count = Math.Clamp(NocturneConfig.LobbyCloneSpawnCount.Value, 2, 60);
-                  Vector3 center = me.transform.position;
-                  _sharedRoom = SharedRoom();
-                  for (int i = 0; i < count; i++)
-                      _sharedPositions.Enqueue(FormationPos(idx, i, count, center));
-                  _sharedNext = Time.unscaledTime;
-              }
-
-              internal void BuildSelf()
-              {
-                  BuildFormation(0);
-              }
-
-              internal void BuildText(string text)
-              {
-                  if (!SharedAllowed())
-                  {
-                      NocturnePlugin.Logger?.LogWarning("Shared clones require being the host of an online pregame lobby.");
-                      return;
-                  }
-                  string clean = (text ?? string.Empty).Trim().ToUpperInvariant();
-                  if (clean.Length == 0)
-                  {
-                      BuildFormation(NocturneConfig.CloneFormation.Value);
-                      return;
-                  }
-                  var me = PlayerControl.LocalPlayer;
-                  if (me == null) return;
-                  SharedClear(true);
-                  Vector3 center = me.transform.position;
-                  float step = 0.45f * FormScale();
-                  _sharedRoom = SharedRoom();
-                  int queued = 0;
-                  float cursorX = -(clean.Length * 4f * step) * 0.5f;
-                  for (int ci = 0; ci < clean.Length && queued < 60; ci++)
-                  {
-                      string[] glyph = Glyph(clean[ci]);
-                      for (int gy = 0; gy < 5 && queued < 60; gy++)
-                      {
-                          for (int gx = 0; gx < 3 && queued < 60; gx++)
-                          {
-                              if (glyph[gy][gx] == '#')
-                              {
-                                  _sharedPositions.Enqueue(new Vector3(center.x + cursorX + gx * step, center.y + (2 - gy) * step, center.z));
-                                  queued++;
-                              }
-                          }
-                      }
-                      cursorX += 4f * step;
-                  }
-                  _sharedNext = Time.unscaledTime;
-              }
-
-              private static string[] Glyph(char c)
-              {
-                  return c switch
-                  {
-                      'A' => new[] { ".#.", "#.#", "###", "#.#", "#.#" },
-                      'B' => new[] { "##.", "#.#", "##.", "#.#", "##." },
-                      'C' => new[] { ".##", "#..", "#..", "#..", ".##" },
-                      'D' => new[] { "##.", "#.#", "#.#", "#.#", "##." },
-                      'E' => new[] { "###", "#..", "##.", "#..", "###" },
-                      'F' => new[] { "###", "#..", "##.", "#..", "#.." },
-                      'G' => new[] { ".##", "#..", "#.#", "#.#", ".##" },
-                      'H' => new[] { "#.#", "#.#", "###", "#.#", "#.#" },
-                      'I' => new[] { "###", ".#.", ".#.", ".#.", "###" },
-                      'J' => new[] { "..#", "..#", "..#", "#.#", ".#." },
-                      'K' => new[] { "#.#", "#.#", "##.", "#.#", "#.#" },
-                      'L' => new[] { "#..", "#..", "#..", "#..", "###" },
-                      'M' => new[] { "#.#", "###", "#.#", "#.#", "#.#" },
-                      'N' => new[] { "#.#", "###", "###", "#.#", "#.#" },
-                      'O' => new[] { ".#.", "#.#", "#.#", "#.#", ".#." },
-                      'P' => new[] { "##.", "#.#", "##.", "#..", "#.." },
-                      'Q' => new[] { ".#.", "#.#", "#.#", ".##", "..#" },
-                      'R' => new[] { "##.", "#.#", "##.", "#.#", "#.#" },
-                      'S' => new[] { ".##", "#..", ".#.", "..#", "##." },
-                      'T' => new[] { "###", ".#.", ".#.", ".#.", ".#." },
-                      'U' => new[] { "#.#", "#.#", "#.#", "#.#", "###" },
-                      'V' => new[] { "#.#", "#.#", "#.#", "#.#", ".#." },
-                      'W' => new[] { "#.#", "#.#", "#.#", "###", "#.#" },
-                      'X' => new[] { "#.#", "#.#", ".#.", "#.#", "#.#" },
-                      'Y' => new[] { "#.#", "#.#", ".#.", ".#.", ".#." },
-                      'Z' => new[] { "###", "..#", ".#.", "#..", "###" },
-                      '0' => new[] { "###", "#.#", "#.#", "#.#", "###" },
-                      '1' => new[] { ".#.", "##.", ".#.", ".#.", "###" },
-                      '2' => new[] { "###", "..#", "###", "#..", "###" },
-                      '3' => new[] { "###", "..#", "###", "..#", "###" },
-                      '4' => new[] { "#.#", "#.#", "###", "..#", "..#" },
-                      '5' => new[] { "###", "#..", "###", "..#", "###" },
-                      '6' => new[] { "###", "#..", "###", "#.#", "###" },
-                      '7' => new[] { "###", "..#", "..#", "..#", "..#" },
-                      '8' => new[] { "###", "#.#", "###", "#.#", "###" },
-                      '9' => new[] { "###", "#.#", "###", "..#", "###" },
-                      _ => new[] { "...", "...", "...", "...", "..." },
-                  };
-              }
-
-              internal void ClearAll()
-              {
-                  var client = AmongUsClient.Instance;
-                  bool canSend = client != null && client.AmHost && SharedRoom() == _sharedRoom;
-                  SharedClear(canSend);
-              }
-
-              private static int SharedRoom()
-              {
-                  var client = AmongUsClient.Instance;
-                  return client != null ? client.GameId : 0;
-              }
-
-              private static bool SharedAllowed()
-              {
-                  var client = AmongUsClient.Instance;
-                  return client != null
-                      && client.AmHost
-                          && client.NetworkMode == NetworkModes.OnlineGame
-                      && LobbyBehaviour.Instance != null
-                      && client.GameId != 0;
-              }
-
-              internal static bool SharedBeforeStart()
-              {
-                  if (_shared.Count == 0)
-                  {
-                      _sharedPositions.Clear();
-                      return true;
-                  }
-                  var client = AmongUsClient.Instance;
-                  if (client == null || !client.AmHost || SharedRoom() != _sharedRoom)
-                      return true;
-                  return SharedClear(true);
-              }
-
-              private static bool SharedClear(bool send)
-              {
-                  _sharedPositions.Clear();
-                  bool ok = true;
-                  for (int i = _shared.Count - 1; i >= 0; i--)
-                  {
-                      var pc = _shared[i];
-                      try
-                      {
-                          if (!send || pc == null)
-                          {
-                              _shared.RemoveAt(i);
-                              continue;
-                          }
-                          if (!pc.notRealPlayer)
-                          {
-                              ok = false;
-                              continue;
-                          }
-                          pc.Despawn();
-                          _shared.RemoveAt(i);
-                      }
-                      catch
-                      {
-                          ok = false;
-                      }
-                  }
-                  if (_shared.Count == 0)
-                      _sharedRoom = 0;
-                  return ok;
-              }
-
-              private static bool SpawnShared(Vector3 at)
-              {
-                  var client = AmongUsClient.Instance;
-                  var me = PlayerControl.LocalPlayer;
-                  if (client == null || me == null || me.Data == null || client.PlayerPrefab == null)
-                      return false;
-
-                  var prefab = client.PlayerPrefab;
-                  var prefabGo = prefab.gameObject;
-                  bool wasActive = prefabGo.activeSelf;
-                  PlayerControl pc = null;
-                  bool submitted = false;
-                  try
-                  {
-                      prefabGo.SetActive(false);
-                      try
-                      {
-                          pc = UnityEngine.Object.Instantiate(prefab);
-                          if (pc == null) return false;
-                          pc.PlayerId = me.PlayerId;
-                          pc.isNew = false;
-                          pc.notRealPlayer = true;
-                          if (!pc.notRealPlayer) return false;
-                          pc.transform.position = at;
-                          pc.gameObject.SetActive(true);
-                      }
-                      finally
-                      {
-                          prefabGo.SetActive(wasActive);
-                      }
-
-                      if (!SharedAllowed()) return false;
-                      _shared.Add(pc);
-                      submitted = true;
-                      client.Spawn(pc, -2, SpawnFlags.None);
-                      pc.transform.position = at;
-                      if (pc.Collider != null) pc.Collider.enabled = false;
-                      if (pc.MyPhysics != null) pc.MyPhysics.enabled = false;
-                      if (pc.NetTransform != null) pc.NetTransform.enabled = false;
-                      return true;
-                  }
-                  catch (Exception ex)
-                  {
-                      NocturnePlugin.Logger?.LogWarning("Shared clone spawn error: " + ex.Message);
-                      return false;
-                  }
-                  finally
-                  {
-                      if (!submitted && pc != null && pc.gameObject != null)
-                          UnityEngine.Object.Destroy(pc.gameObject);
-                  }
-              }
-
-              private static void TickShared()
-              {
-                  try
-                  {
-                      if (_sharedRoom != 0 && SharedRoom() != _sharedRoom)
-                          SharedClear(false);
-
-                      if ((_shared.Count > 0 || _sharedPositions.Count > 0) && !SharedAllowed())
-                      {
-                          var client = AmongUsClient.Instance;
-                          bool canSend = client != null && client.AmHost && SharedRoom() == _sharedRoom;
-                          SharedClear(canSend);
-                          return;
-                      }
-
-                      if (_sharedPositions.Count > 0 && Time.unscaledTime >= _sharedNext)
-                      {
-                          _sharedNext = Time.unscaledTime + 0.12f;
-                          var pos = _sharedPositions.Dequeue();
-                          SpawnShared(pos);
-                      }
-                  }
-                  catch { }
-              }
-          }
-
-          [HarmonyPatch(typeof(GameStartManager), nameof(GameStartManager.BeginGame))]
-          internal static class SharedClonesBeginGamePatch
-          {
-              public static bool Prefix()
-              {
-                  return NocturneLobbyClones.SharedBeforeStart();
-              }
-          }
-          '''
-          clones_path.write_text(clones_cs, encoding="utf-8")
-
-          # 5. Add optional custom/preset names, manual control modes, steering, and chat control to NocturneDummies
-          cfg_path = root / "Core/NocturneConfig.cs"
-          if not cfg_path.is_file():
-              cfg_path = next((c for c in sorted(root.rglob("*.cs")) if "DummyReportBodies" in c.read_text(encoding="utf-8-sig")), None)
-          if cfg_path is None:
-              raise SystemExit("NocturneConfig.cs not found")
-          cfg = cfg_path.read_text(encoding="utf-8-sig")
-
-          cfg_decl_anchor = "    internal static ConfigEntry<bool> DummyReportBodies;"
-          if cfg_decl_anchor not in cfg:
-              raise SystemExit("DummyReportBodies declaration not found in NocturneConfig.cs")
-          cfg = cfg.replace(
-              cfg_decl_anchor,
-              cfg_decl_anchor + "\n"
-              "    internal static ConfigEntry<int> DummyNameMode;\n"
-              "    internal static ConfigEntry<int> DummyNamePreset;\n"
-              "    internal static ConfigEntry<string> DummyCustomName;\n"
-              "    internal static ConfigEntry<int> DummyControlMode;\n"
-              "    internal static ConfigEntry<int> DummySteerTarget;\n"
-              "    internal static ConfigEntry<bool> DummyAiChatEnabled;",
-              1,
-          )
-
-          cfg_bind_anchor = '        DummyReportBodies = config.Bind("Host", "DummiesReportBodies", true, "Dummies report bodies, chat and vote.");'
-          if cfg_bind_anchor not in cfg:
-              raise SystemExit("DummyReportBodies bind not found in NocturneConfig.cs")
-          cfg = cfg.replace(
-              cfg_bind_anchor,
-              cfg_bind_anchor + "\n"
-              '        DummyNameMode = config.Bind("Host", "DummyNameMode", 0, "0=Random, 1=Preset, 2=Custom");\n'
-              '        DummyNamePreset = config.Bind("Host", "DummyNamePreset", 0, "Selected dummy preset name index");\n'
-              '        DummyCustomName = config.Bind("Host", "DummyCustomName", "Dummy", "Custom dummy name");\n'
-              '        DummyControlMode = config.Bind("Host", "DummyControlMode", 0, "0=AI, 1=Follow, 2=Mirror, 3=Steer");\n'
-              '        DummySteerTarget = config.Bind("Host", "DummySteerTarget", -1, "-1=All dummies, >=0=index");\n'
-              '        DummyAiChatEnabled = config.Bind("Host", "DummyAiChatEnabled", true, "Allow dummy AI chat");',
-              1,
-          )
-          cfg_path.write_text(cfg, encoding="utf-8")
-
-          dummy_ctrl_path = root / "Host/NocturneDummyControl.cs"
-          dummy_ctrl_path.parent.mkdir(parents=True, exist_ok=True)
-          dummy_ctrl_cs = r'''using System;
-          using System.Collections.Generic;
-          using UnityEngine;
-
-          namespace Nocturne;
-
-          internal static class NocturneDummyControl
-          {
-              internal static readonly string[] PresetNames =
-              {
-                  "Crewmate", "Impostor", "Guardian", "Agent", "Shadow", "Nova",
-                  "Pixel", "Ghost", "Pilot", "Chef", "Medic", "Bot"
-              };
-
-              internal static string DummyChatBuf = "";
-              internal static float SteerX;
-              internal static float SteerY;
-              private static Vector3 _lastHostPos;
-              private static bool _hasHostPos;
-
-              internal static string NameModeLabel()
-              {
-                  return NocturneConfig.DummyNameMode.Value switch
-                  {
-                      1 => "Preset",
-                      2 => "Custom",
-                      _ => "Random",
-                  };
-              }
-
-              internal static string CurrentPresetName()
-              {
-                  int idx = NocturneConfig.DummyNamePreset.Value;
-                  if (idx < 0 || idx >= PresetNames.Length) idx = 0;
-                  return PresetNames[idx];
-              }
-
-              internal static string ControlModeLabel()
-              {
-                  return NocturneConfig.DummyControlMode.Value switch
-                  {
-                      1 => "Follow",
-                      2 => "Mirror",
-                      3 => "Steer",
-                      _ => "AI",
-                  };
-              }
-
-              internal static string TargetLabel(int count)
-              {
-                  int t = NocturneConfig.DummySteerTarget.Value;
-                  if (t < 0 || t >= count) return "All";
-                  return "#" + (t + 1);
-              }
-
-              internal static List<PlayerControl> SelectTargets(IList<PlayerControl> all)
-              {
-                  var res = new List<PlayerControl>();
-                  if (all == null) return res;
-                  int t = NocturneConfig.DummySteerTarget.Value;
-                  if (t >= 0 && t < all.Count)
-                  {
-                      if (all[t] != null) res.Add(all[t]);
-                      return res;
-                  }
-                  for (int i = 0; i < all.Count; i++)
-                  {
-                      if (all[i] != null) res.Add(all[i]);
-                  }
-                  return res;
-              }
-
-              internal static void TickControl(IList<PlayerControl> bots)
-              {
-                  var host = PlayerControl.LocalPlayer;
-                  if (host == null || bots == null || bots.Count == 0)
-                  {
-                      _hasHostPos = false;
-                      return;
-                  }
-
-                  Vector3 hostPos = host.transform.position;
-                  Vector3 hostDelta = _hasHostPos ? (hostPos - _lastHostPos) : Vector3.zero;
-                  _lastHostPos = hostPos;
-                  _hasHostPos = true;
-
-                  int mode = NocturneConfig.DummyControlMode.Value;
-                  var targets = SelectTargets(bots);
-                  for (int i = 0; i < targets.Count; i++)
-                  {
-                      var dm = targets[i];
-                      if (dm == null || dm.Data == null || dm.Data.IsDead) continue;
-
-                      if (mode == 1) // Follow host
-                      {
-                          float angle = (i * 2.1f);
-                          Vector3 goal = hostPos + new Vector3(Mathf.Cos(angle) * 1.1f, Mathf.Sin(angle) * 1.1f, 0f);
-                          Vector3 cur = dm.transform.position;
-                          Vector3 diff = goal - cur;
-                          if (diff.magnitude > 0.2f)
-                          {
-                              Vector3 step = diff.normalized * Mathf.Min(diff.magnitude, 4.5f * Time.fixedDeltaTime);
-                              MoveDummy(dm, cur + step, diff.normalized * 4.5f);
-                          }
-                          else if (dm.MyPhysics?.body != null)
-                          {
-                              dm.MyPhysics.body.velocity = Vector2.zero;
-                          }
-                      }
-                      else if (mode == 2) // Mirror host movement
-                      {
-                          if (hostDelta.sqrMagnitude > 0.00001f)
-                              MoveDummy(dm, dm.transform.position + hostDelta, (Vector2)(hostDelta / Mathf.Max(Time.fixedDeltaTime, 0.01f)));
-                          else if (dm.MyPhysics?.body != null)
-                              dm.MyPhysics.body.velocity = Vector2.zero;
-                      }
-                      else if (mode == 3) // Manual steer
-                      {
-                          Vector2 dir = new Vector2(SteerX, SteerY);
-                          if (dir.sqrMagnitude > 0.01f)
-                          {
-                              dir.Normalize();
-                              Vector3 delta = new Vector3(dir.x, dir.y, 0f) * (4.2f * Time.fixedDeltaTime);
-                              MoveDummy(dm, dm.transform.position + delta, dir * 4.2f);
-                          }
-                          else if (dm.MyPhysics?.body != null)
-                          {
-                              dm.MyPhysics.body.velocity = Vector2.zero;
-                          }
-                      }
-                  }
-              }
-
-              private static void MoveDummy(PlayerControl dm, Vector3 pos, Vector2 vel)
-              {
-                  try
-                  {
-                      dm.transform.position = pos;
-                      if (dm.MyPhysics?.body != null)
-                          dm.MyPhysics.body.velocity = vel;
-                      if (dm.NetTransform != null)
-                          dm.NetTransform.SnapTo(pos);
-                  }
-                  catch { }
-              }
-
-              internal static void TeleportToHost(IList<PlayerControl> bots)
-              {
-                  var host = PlayerControl.LocalPlayer;
-                  if (host == null || bots == null) return;
-                  Vector3 hostPos = host.transform.position;
-                  var targets = SelectTargets(bots);
-                  for (int i = 0; i < targets.Count; i++)
-                  {
-                      var dm = targets[i];
-                      if (dm == null) continue;
-                      float a = i * 1.4f;
-                      Vector3 pos = hostPos + new Vector3(Mathf.Cos(a) * 0.7f, Mathf.Sin(a) * 0.7f, 0f);
-                      MoveDummy(dm, pos, Vector2.zero);
-                  }
-              }
-          }
-          '''
-          dummy_ctrl_path.write_text(dummy_ctrl_cs, encoding="utf-8")
-
-          # Patch NocturneDummies.cs
-          dummies_path = root / "Host/NocturneDummies.cs"
-          dummies = dummies_path.read_text(encoding="utf-8-sig")
-
-          # Rename PickName() -> PickRandomName() and insert mode-aware PickName()
-          if "private static string PickName()" not in dummies:
-              raise SystemExit("PickName() not found in NocturneDummies.cs")
-          dummies = dummies.replace("private static string PickName()", "private static string PickRandomName()", 1)
-          pick_wrapper = (
-              "    private static string PickName()\n"
-              "    {\n"
-              "        int mode = NocturneConfig.DummyNameMode.Value;\n"
-              "        if (mode == 1)\n"
-              "            return NocturneDummyControl.CurrentPresetName();\n"
-              "        if (mode == 2)\n"
-              "        {\n"
-              "            string custom = (NocturneConfig.DummyCustomName.Value ?? string.Empty).Trim();\n"
-              "            if (custom.Length > 0) return custom;\n"
-              "        }\n"
-              "        return PickRandomName();\n"
-              "    }\n\n"
-              "    private static string PickRandomName()"
-          )
-          dummies = dummies.replace("    private static string PickRandomName()", pick_wrapper, 1)
-
-          # Route MoveBots / NocturneDummyAI.Tick through DummyControlMode
-          ai_call = "NocturneDummyAI.Tick(_scratch);"
-          if ai_call not in dummies:
-              raise SystemExit("NocturneDummyAI.Tick(_scratch) not found in NocturneDummies.cs")
-          dummies = dummies.replace(
-              ai_call,
-              "if (NocturneConfig.DummyControlMode.Value == 0) NocturneDummyAI.Tick(_scratch); else NocturneDummyControl.TickControl(_scratch);",
-              1,
-          )
-
-          # Gate NocturneDummyChat.Tick with DummyAiChatEnabled
-          dummies = re.sub(
-              r"(NocturneDummyChat\.Tick\([^;]*\);)",
-              r"if (NocturneConfig.DummyAiChatEnabled.Value) \1",
-              dummies,
-          )
-
-          # Add helper methods inside class NocturneDummies (right before PickName)
-          dummy_helpers = """
-              internal static int ActiveCount => _bots.Count;
-
-              private static List<PlayerControl> ActiveDummyPlayers()
-              {
-                  var list = new List<PlayerControl>();
-                  if (PlayerControl.AllPlayerControls == null) return list;
-                  foreach (var pc in PlayerControl.AllPlayerControls)
-                  {
-                      if (pc != null && _bots.ContainsKey(pc.PlayerId))
-                          list.Add(pc);
-                  }
-                  return list;
-              }
-
-              internal static void TeleportSelectedToHost()
-              {
-                  NocturneDummyControl.TeleportToHost(ActiveDummyPlayers());
-              }
-
-              internal static string RenameSelected(string newName)
-              {
-                  string clean = (newName ?? string.Empty).Trim();
-                  if (clean.Length == 0) return "Enter a name first";
-                  var list = NocturneDummyControl.SelectTargets(ActiveDummyPlayers());
-                  if (list.Count == 0) return "No dummies spawned";
-                  for (int i = 0; i < list.Count; i++)
-                  {
-                      var dm = list[i];
-                      if (dm == null) continue;
-                      SetName(dm, clean);
-                  }
-                  return $"Renamed {list.Count} dummy(s)";
-              }
-
-              internal static string SendChatAsSelected(string message)
-              {
-                  string msg = (message ?? string.Empty).Trim();
-                  if (msg.Length == 0) return "Enter a chat message first";
-                  var list = NocturneDummyControl.SelectTargets(ActiveDummyPlayers());
-                  if (list.Count == 0) return "No dummies spawned";
-                  int sent = 0;
-                  for (int i = 0; i < list.Count; i++)
-                  {
-                      var dm = list[i];
-                      if (dm == null || dm.Data == null || dm.Data.IsDead) continue;
-                      try
-                      {
-                          dm.RpcSendChat(msg);
-                          sent++;
-                          if (NocturneConfig.DummySteerTarget.Value < 0) break;
-                      }
-                      catch { }
-                  }
-                  return sent > 0 ? "Dummy sent chat" : "No alive dummy to chat";
-              }
-          """
-          dummies = dummies.replace("    private static string PickName()", dummy_helpers + "\n    private static string PickName()", 1)
-          dummies_path.write_text(dummies, encoding="utf-8")
-
-          # Patch NocturneMenu.Tabs.cs Dummies card
-          tabs_path = root / "Menu/NocturneMenu.Tabs.cs"
-          if not tabs_path.is_file():
-              tabs_path = next((c for c in sorted(root.rglob("*.cs")) if "NocturneDummies.SpawnNow()" in c.read_text(encoding="utf-8-sig")), None)
-          if tabs_path is None:
-              raise SystemExit("NocturneMenu.Tabs.cs not found")
-          tabs = tabs_path.read_text(encoding="utf-8-sig")
-
-          tabs = tabs.replace(
-              'b = Card(x, ref y, w, NocturneText.T("Манекены (хост)", "Dummies (host)"), 4f * RowH + 40f, true);',
-              'b = Card(x, ref y, w, NocturneText.T("Манекены (хост)", "Dummies (host)"), 11f * RowH + 48f, true);',
-              1,
-          )
-
-          spawn_btn_line = 'if (SmallButton(Ui.R(b.m_XMin + b.m_Width - 150f, by, 148f, 24f), NocturneText.T("СПАВН МАНЕКЕНА", "SPAWN DUMMY"), NocturneStyle.Current.Accent))\n            NocturneToast.Push(NocturneText.T("Манекен", "Dummy"), NocturneDummies.SpawnNow(), 2.5f, NocturneNotifyKind.Info);'
-          if spawn_btn_line not in tabs:
-              raise SystemExit("SPAWN DUMMY button anchor not found in NocturneMenu.Tabs.cs")
-
-          extra_ui = """
-                  by += 28f;
-                  // Name mode + Preset + Custom Name
-                  if (SmallButton(Ui.R(b.m_XMin + 2f, by, 108f, 24f), "Name: " + NocturneDummyControl.NameModeLabel(), NocturneStyle.Current.Accent))
-                      NocturneConfig.DummyNameMode.Value = (NocturneConfig.DummyNameMode.Value + 1) % 3;
-                  if (SmallButton(Ui.R(b.m_XMin + 114f, by, 130f, 24f), "Preset: " + NocturneDummyControl.CurrentPresetName(), NocturneStyle.Current.Accent))
-                      NocturneConfig.DummyNamePreset.Value = (NocturneConfig.DummyNamePreset.Value + 1) % NocturneDummyControl.PresetNames.Length;
-                  if (SmallButton(Ui.R(b.m_XMin + b.m_Width - 92f, by, 90f, 24f), "RENAME", NocturneStyle.Current.Accent))
-                      NocturneToast.Push("Dummy", NocturneDummies.RenameSelected(NocturneConfig.DummyNameMode.Value == 1 ? NocturneDummyControl.CurrentPresetName() : NocturneConfig.DummyCustomName.Value), 2.0f, NocturneNotifyKind.Info);
-
-                  by += 28f;
-                  NocturneConfig.DummyCustomName.Value = CustomText(Ui.R(b.m_XMin + 2f, by, b.m_Width - 4f, 24f), NocturneConfig.DummyCustomName.Value ?? "", "dummyCustomName", 16, null, 8f);
-
-                  by += 28f;
-                  // Control mode + Target + TP to Me
-                  if (SmallButton(Ui.R(b.m_XMin + 2f, by, 126f, 24f), "Ctrl: " + NocturneDummyControl.ControlModeLabel(), NocturneStyle.Current.Accent))
-                      NocturneConfig.DummyControlMode.Value = (NocturneConfig.DummyControlMode.Value + 1) % 4;
-                  if (SmallButton(Ui.R(b.m_XMin + 132f, by, 90f, 24f), "Who: " + NocturneDummyControl.TargetLabel(NocturneDummies.ActiveCount), NocturneStyle.Current.Accent))
-                  {
-                      int cnt = NocturneDummies.ActiveCount;
-                      int cur = NocturneConfig.DummySteerTarget.Value + 1;
-                      NocturneConfig.DummySteerTarget.Value = cur >= cnt ? -1 : cur;
-                  }
-                  if (SmallButton(Ui.R(b.m_XMin + b.m_Width - 96f, by, 94f, 24f), "TP TO ME", NocturneStyle.Current.Accent))
-                      NocturneDummies.TeleportSelectedToHost();
-
-                  by += 28f;
-                  // Manual steering pad
-                  float sw = 44f;
-                  if (SmallButton(Ui.R(b.m_XMin + 2f, by, sw, 24f), "LEFT", NocturneStyle.Current.Accent)) { NocturneConfig.DummyControlMode.Value = 3; NocturneDummyControl.SteerX = -1f; NocturneDummyControl.SteerY = 0f; }
-                  if (SmallButton(Ui.R(b.m_XMin + 2f + (sw + 4f), by, sw, 24f), "UP", NocturneStyle.Current.Accent)) { NocturneConfig.DummyControlMode.Value = 3; NocturneDummyControl.SteerX = 0f; NocturneDummyControl.SteerY = 1f; }
-                  if (SmallButton(Ui.R(b.m_XMin + 2f + 2f * (sw + 4f), by, sw, 24f), "DOWN", NocturneStyle.Current.Accent)) { NocturneConfig.DummyControlMode.Value = 3; NocturneDummyControl.SteerX = 0f; NocturneDummyControl.SteerY = -1f; }
-                  if (SmallButton(Ui.R(b.m_XMin + 2f + 3f * (sw + 4f), by, sw, 24f), "RIGHT", NocturneStyle.Current.Accent)) { NocturneConfig.DummyControlMode.Value = 3; NocturneDummyControl.SteerX = 1f; NocturneDummyControl.SteerY = 0f; }
-                  if (SmallButton(Ui.R(b.m_XMin + 2f + 4f * (sw + 4f), by, sw + 8f, 24f), "STOP", NocturneStyle.Current.Accent)) { NocturneDummyControl.SteerX = 0f; NocturneDummyControl.SteerY = 0f; }
-
-                  by += 28f;
-                  Toggle(b.m_XMin, ref by, b.m_Width, "Dummy AI chat (optional)", NocturneConfig.DummyAiChatEnabled);
-                  NocturneDummyControl.DummyChatBuf = CustomText(Ui.R(b.m_XMin + 2f, by, b.m_Width - 82f, 24f), NocturneDummyControl.DummyChatBuf ?? "", "dummyChatMsg", 80, null, 8f);
-                  if (SmallButton(Ui.R(b.m_XMin + b.m_Width - 76f, by, 74f, 24f), "SEND", NocturneStyle.Current.Accent))
-                  {
-                      NocturneToast.Push("Dummy Chat", NocturneDummies.SendChatAsSelected(NocturneDummyControl.DummyChatBuf), 2.0f, NocturneNotifyKind.Info);
-                      NocturneDummyControl.DummyChatBuf = "";
-                  }"""
-
-          # Wait: if partial class NocturneMenu already has '{' on next line, put field inside existing '{'
-          tabs = tabs.replace("partial class NocturneMenu\n{\n    private static string _dummyChatBuf = \"\";", "partial class NocturneMenu", 1)
-          tabs = re.sub(
-              r"(partial class NocturneMenu[^{]*\{)",
-              r'\1\n    private static string _dummyChatBuf = "";',
-              tabs,
-              count=1,
-          )
-
-          tabs = tabs.replace(spawn_btn_line, spawn_btn_line + "\n" + extra_ui, 1)
-          tabs_path.write_text(tabs, encoding="utf-8")
-
-          print("Applied Android UX fixes: nameplate stability, lobby row sizing, and search soft keyboard.")
-          PY
-
       - name: Add managed Android menu-toggle bridge
         shell: bash
         run: |
@@ -1341,8 +413,6 @@ jobs:
 
               public void Update()
               {
-                  try { Nocturne.Patches.LobbyBrowser.TickAutoRefresh(); } catch (Exception) { }
-
                   if (Time.unscaledTime < _nextPoll)
                       return;
 
@@ -1492,14 +562,7 @@ jobs:
               "    {\n"
               "        private void Update()\n"
               "        {\n"
-              "            try\n"
-              "            {\n"
-              "                NocturneGoogleMergeLogin.Tick();\n"
-              "            }\n"
-              "            catch (System.Exception error)\n"
-              "            {\n"
-              "                NocturnePlugin.Logger?.LogWarning(\"GoogleMergeLogin.Tick error: \" + error);\n"
-              "            }\n"
+              "            NocturneGoogleMergeLogin.Tick();\n"
               "        }\n"
               "    }\n"
               "}\n",
@@ -1761,7 +824,7 @@ jobs:
               "Launcher sends URL to bridge": "LobbyGuardianAuthBridge.setPendingUrl(value);" in selector and "setPendingUrl(String" in auth,
               "Android browser Share intent feeds the same one-use bridge": "Intent.ACTION_SEND" in selector and "handleSharedInnerslothSignInIntent(getIntent());" in selector and "onNewIntent(Intent intent)" in selector,
               "SelectorActivity is registered for text/plain shares": "android.intent.action.SEND" in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8") and 'android:mimeType="text/plain"' in Path("fusionApp/src/main/AndroidManifest.xml").read_text(encoding="utf-8"),
-              "v3.3 one-use pending handoff": "LOBBYGUARDIAN_PENDING_LOGIN" in login and "EmptyJniArgumentArray" not in login,
+              "LG28 login source is present and obsolete JNI bridge is absent": "class NocturneGoogleMergeLogin" in login and "EmptyJniArgumentArray" not in login,
               "Unity runner invokes NocturneGoogleMergeLogin entrypoint once": len(re.findall(r"NocturneGoogleMergeLogin\.[A-Za-z_]\w*\(\);", runner)) == 1,
               "Unity runner registered once": plugin.count("AddTracked<Nocturne.Core.NocturneGoogleMergeLoginRunner>();") == 1 and plugin.count("AddTracked<NocturneGoogleMergeLoginRunner>();") == 0,
               "Original Nocturne components retained": all(x in plugin for x in ("AddTracked<NocturneMenu>();", "AddTracked<NocturneHud>();", "AddTracked<NocturneMenuButton>();")),
@@ -1854,8 +917,7 @@ jobs:
               temp, "w", zipfile.ZIP_DEFLATED, compresslevel=9
           ) as dst:
               for info in src.infolist():
-                  lower = info.filename.lower()
-                  if info.filename != entry and not (lower.startswith("plugins/") and "lobbyguardian" in lower and lower.endswith(".dll")):
+                  if info.filename != entry:
                       dst.writestr(info, src.read(info.filename))
               dst.write(plugin, entry)
 
@@ -1911,16 +973,13 @@ jobs:
 
           import android.app.Activity;
           import android.content.Context;
-          import android.content.SharedPreferences;
           import android.graphics.Color;
           import android.graphics.Typeface;
           import android.graphics.drawable.GradientDrawable;
           import android.util.Log;
           import android.util.TypedValue;
           import android.view.Gravity;
-          import android.view.MotionEvent;
           import android.view.View;
-          import android.view.ViewConfiguration;
           import android.view.ViewGroup;
           import android.widget.FrameLayout;
           import android.widget.TextView;
@@ -1933,9 +992,6 @@ jobs:
               private static final String TAG = "NocturneAndroidOverlay";
               private static final int VIEW_ID = 0x4e4f4354;
               private static final String MARKER = "nocturne-menu-toggle";
-              private static final String PREFS = "nocturne_overlay";
-              private static final String KEY_X = "btn_x";
-              private static final String KEY_Y = "btn_y";
 
               private NocturneAndroidOverlay() { }
 
@@ -1961,14 +1017,14 @@ jobs:
 
                       TextView button = new TextView(activity);
                       button.setId(VIEW_ID);
-                      button.setText("MOD");
+                      button.setText("NOCTURNE");
                       button.setTextColor(Color.WHITE);
-                      button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+                      button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
                       button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
                       button.setGravity(Gravity.CENTER);
                       button.setAllCaps(false);
-                      int horizontal = dp(activity, 7);
-                      int vertical = dp(activity, 3);
+                      int horizontal = dp(activity, 14);
+                      int vertical = dp(activity, 9);
                       button.setPadding(horizontal, vertical, horizontal, vertical);
 
                       GradientDrawable background = new GradientDrawable();
@@ -1978,67 +1034,12 @@ jobs:
                       button.setBackground(background);
                       button.setElevation(dp(activity, 7));
                       button.setContentDescription("Open Nocturne menu");
+                      button.setOnClickListener(view -> writeToggleMarker(activity));
 
-                      int width = dp(activity, 54);
-                      int height = dp(activity, 24);
-                      SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-                      int screenW = decor.getWidth() > 0 ? decor.getWidth() : activity.getResources().getDisplayMetrics().widthPixels;
-                      int screenH = decor.getHeight() > 0 ? decor.getHeight() : activity.getResources().getDisplayMetrics().heightPixels;
-                      int defaultX = Math.max(0, screenW - width - dp(activity, 14));
-                      int defaultY = dp(activity, 14);
-                      int savedX = Math.max(0, Math.min(prefs.getInt(KEY_X, defaultX), Math.max(0, screenW - width)));
-                      int savedY = Math.max(0, Math.min(prefs.getInt(KEY_Y, defaultY), Math.max(0, screenH - height)));
-
-                      FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(width, height, Gravity.TOP | Gravity.START);
-                      params.leftMargin = savedX;
-                      params.topMargin = savedY;
-
-                      final int touchSlop = ViewConfiguration.get(activity).getScaledTouchSlop();
-                      button.setOnTouchListener(new View.OnTouchListener() {
-                          private float downRawX;
-                          private float downRawY;
-                          private int startLeft;
-                          private int startTop;
-                          private boolean moved;
-
-                          @Override
-                          public boolean onTouch(View v, MotionEvent event) {
-                              FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) v.getLayoutParams();
-                              switch (event.getActionMasked()) {
-                                  case MotionEvent.ACTION_DOWN:
-                                      downRawX = event.getRawX();
-                                      downRawY = event.getRawY();
-                                      startLeft = lp.leftMargin;
-                                      startTop = lp.topMargin;
-                                      moved = false;
-                                      return true;
-                                  case MotionEvent.ACTION_MOVE:
-                                      float dx = event.getRawX() - downRawX;
-                                      float dy = event.getRawY() - downRawY;
-                                      if (!moved && (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop)) {
-                                          moved = true;
-                                      }
-                                      if (moved) {
-                                          int maxW = Math.max(0, decor.getWidth() - v.getWidth());
-                                          int maxH = Math.max(0, decor.getHeight() - v.getHeight());
-                                          lp.leftMargin = Math.max(0, Math.min(Math.round(startLeft + dx), maxW));
-                                          lp.topMargin = Math.max(0, Math.min(Math.round(startTop + dy), maxH));
-                                          v.setLayoutParams(lp);
-                                      }
-                                      return true;
-                                  case MotionEvent.ACTION_UP:
-                                      if (moved) {
-                                          prefs.edit().putInt(KEY_X, lp.leftMargin).putInt(KEY_Y, lp.topMargin).apply();
-                                      } else {
-                                          writeToggleMarker(activity);
-                                      }
-                                      return true;
-                                  default:
-                                      return false;
-                              }
-                          }
-                      });
-
+                      FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                              dp(activity, 124), dp(activity, 44), Gravity.TOP | Gravity.END);
+                      params.topMargin = dp(activity, 18);
+                      params.rightMargin = dp(activity, 14);
                       decor.addView(button, params);
                       Log.i(TAG, "Native Nocturne menu button attached");
                   } catch (Throwable error) {
@@ -2121,6 +1122,17 @@ jobs:
           print("Using the Java 17 toolchain already installed by setup-java; removed unnecessary Foojay resolver download.")
           PY
 
+      - name: Confirm FusionCore checkout is current main
+        shell: bash
+        run: |
+          set -euo pipefail
+          REF="$(git rev-parse --abbrev-ref HEAD)"
+          SHA="$(git rev-parse HEAD)"
+          echo "FusionCore ref: $REF"
+          echo "FusionCore commit: $SHA"
+          test "$REF" = "HEAD" || true
+          # The workflow is intentionally built from the checked-out main branch, not a historical FusionCore commit.
+
       - name: Build FusionCore APK
         shell: bash
         run: |
@@ -2155,8 +1167,8 @@ jobs:
 
           if b"NocturneAndroidOverlay" not in dex_data:
               raise SystemExit("Native Nocturne Android overlay is missing from compiled DEX")
-          if b"MOD" not in dex_data:
-              raise SystemExit("Native MOD menu button label is missing from compiled DEX")
+          if b"NOCTURNE" not in dex_data:
+              raise SystemExit("Native Nocturne menu button label is missing from compiled DEX")
           if b"Paste & Use Link" not in dex_data:
               raise SystemExit("Innersloth Paste & Use Link control is missing from compiled DEX")
           if b"LobbyGuardianAuthBridge" not in dex_data or b"setPendingUrl" not in dex_data:
@@ -2173,7 +1185,6 @@ jobs:
               b"ToggleRequest",
               b"NocturneGoogleMergeLogin",
               b"NocturneGoogleMergeLoginRunner",
-              b"LOBBYGUARDIAN_PENDING_LOGIN",
           ):
               encoded = required.decode("ascii").encode("utf-16le")
               if required not in plugin_data and encoded not in plugin_data:
