@@ -40,11 +40,11 @@ jobs:
           source = urllib.request.urlopen(url, timeout=60).read().decode("utf-8")
           if "public class BootstrapActivity" not in source:
               raise SystemExit("Downloaded BootstrapActivity is not valid Java")
-          source = source.replace("import android.os.Looper;", "import android.os.Looper;\nimport android.system.Os;", 1)
+          source = source.replace("import android.os.Looper;", "import android.os.Looper;\nimport android.system.ErrnoException;\nimport android.system.Os;", 1)
           anchor = "        super.onCreate(savedInstanceState);\n"
           if source.count(anchor) != 1:
               raise SystemExit("Expected exactly one BootstrapActivity onCreate anchor")
-          inject = anchor + "        File appTempDir = new File(getCacheDir(), \"fusion-tmp\");\n        if (!appTempDir.exists() && !appTempDir.mkdirs()) {\n            throw new IllegalStateException(\"Unable to create app-private FusionCore temp directory\");\n        }\n        String path = appTempDir.getAbsolutePath();\n        Os.setenv(\"TMPDIR\", path, true);\n        Os.setenv(\"TMP\", path, true);\n        Os.setenv(\"TEMP\", path, true);\n"
+          inject = anchor + "        File appTempDir = new File(getCacheDir(), \"fusion-tmp\");\n        if (!appTempDir.exists() && !appTempDir.mkdirs()) {\n            throw new IllegalStateException(\"Unable to create app-private FusionCore temp directory\");\n        }\n        String path = appTempDir.getAbsolutePath();\n        try {\n            Os.setenv(\"TMPDIR\", path, true);\n            Os.setenv(\"TMP\", path, true);\n            Os.setenv(\"TEMP\", path, true);\n        } catch (ErrnoException e) {\n            throw new IllegalStateException(\"Unable to configure app-private FusionCore temp environment\", e);\n        }\n"
           source = source.replace(anchor, inject, 1)
           path.write_text(source, encoding="utf-8")
           print("Restored current FusionCore BootstrapActivity and configured app-private TMPDIR/TMP/TEMP.")
