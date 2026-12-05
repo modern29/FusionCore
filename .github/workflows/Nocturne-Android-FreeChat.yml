@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 55
     env:
       BEPINEX_VERSION: ${{ inputs.game_libs_version || '6.0.0-be.788' }}
-      NOCTURNE_COMMIT: 7779298c15553baeabab95d8ab92b369d3a3af14
+      NOCTURNE_COMMIT: 6b7d37872adc5bda4cbb58d674c95e3bef884e82
       MARKER_NAME: nocturne-menu-toggle
 
     steps:
