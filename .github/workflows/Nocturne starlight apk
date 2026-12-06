@@ -1,0 +1,390 @@
+name: Nocturne Android APK - Starlight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Download Starlight 2.3.2
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p build
+
+          curl -L --fail --retry 3 \
+            -o build/starlight.apk \
+            https://github.com/All-Of-Us-Mods/starlight-releases/releases/download/2320/starlight-2320.apk
+
+          echo "a0dec1909f9d5dcf38a1ec72633fbb7afd33748e9aec84f93f7895b9d98bee9  build/starlight.apk" \
+            | sha256sum -c -
+
+      - name: HARD CHECK - Starlight only
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -d "fusionApp" ]; then
+            echo "ERROR: fusionApp exists. This workflow must NOT use FusionCore."
+            exit 1
+          fi
+
+          if [ -f "gradlew" ]; then
+            echo "ERROR: Gradle/FusionCore build detected."
+            exit 1
+          fi
+
+          echo "Confirmed: no FusionCore Android build will be used."
+
+      - name: Extract Android interop
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARCHIVE="interop/nocturne-full-interop(1).zip"
+
+          test -s "$ARCHIVE"
+
+          mkdir -p build/interop
+          unzip -oq "$ARCHIVE" -d build/interop
+
+          test -s build/interop/Assembly-CSharp.dll
+          test -s build/interop/Il2CppInterop.Runtime.dll
+
+      - name: Checkout Nocturne source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone https://github.com/Veltrix-s/OnyxMenu.git nocturne-src
+          git -C nocturne-src checkout 7779298c15553baeabab95d8ab92b369d3a3af14
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Prepare Android-compatible Nocturne
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          root = Path("nocturne-src/src")
+
+          project = root / "Nocturne.csproj"
+          plugin = root / "Core/NocturnePlugin.cs"
+          chat = root / "Chat/ChatPatches.cs"
+          gfx = root / "Music/PlayerGfx.cs"
+
+          for path in (project, plugin, chat, gfx):
+              if not path.is_file():
+                  raise SystemExit(f"Missing required source: {path}")
+
+          # Android cannot use the desktop BepInProcess gate.
+          source = plugin.read_text(encoding="utf-8-sig")
+
+          source = source.replace(
+              '[BepInProcess("Among Us.exe")]\n',
+              "",
+              1
+          )
+
+          # Disable desktop-only startup dependencies.
+          source = source.replace(
+              "        NocturneDependencies.Setup();\n"
+              "        Logger = Log;\n"
+              "        NocturneDependencies.FlushLog();",
+              "        Logger = Log;",
+              1
+          )
+
+          # Desktop-only components.
+          source = source.replace(
+              "        AddTracked<NocturneMusicPlayer>();\n",
+              ""
+          )
+          source = source.replace(
+              "        AddTracked<NocturneDiscordPresence>();\n",
+              ""
+          )
+
+          source = source.replace(
+              "AddTracked<NocturneMusicPlayer>();",
+              ""
+          )
+          source = source.replace(
+              "AddTracked<NocturneDiscordPresence>();",
+              ""
+          )
+
+          plugin.write_text(source, encoding="utf-8")
+
+          # Android-compatible chat caret handling.
+          chat_source = chat.read_text(encoding="utf-8-sig")
+          chat_source = chat_source.replace(
+              "box.caretPos",
+              "cur.Length"
+          )
+          chat.write_text(chat_source, encoding="utf-8")
+
+          # Remove desktop poster dependency.
+          gfx_source = gfx.read_text(encoding="utf-8-sig")
+          gfx_source = gfx_source.replace(
+              "PlayerPoster.W",
+              "300f"
+          )
+          gfx.write_text(gfx_source, encoding="utf-8")
+
+          # Configure .NET target.
+          tree = ET.parse(project)
+          xml = tree.getroot()
+
+          pg = xml.find("PropertyGroup")
+          if pg is None:
+              pg = ET.SubElement(xml, "PropertyGroup")
+
+          target = pg.find("TargetFramework")
+          if target is None:
+              target = ET.SubElement(pg, "TargetFramework")
+          target.text = "net10.0"
+
+          constants = pg.find("DefineConstants")
+          if constants is None:
+              constants = ET.SubElement(pg, "DefineConstants")
+          constants.text = "$(DefineConstants);NOCTURNE_ANDROID"
+
+          # Remove WinRT project references.
+          for group in xml.findall("ItemGroup"):
+              for item in list(group):
+                  include = item.attrib.get(
+                      "Include", ""
+                  ).replace("\\", "/").lower()
+
+                  if (
+                      item.tag == "ProjectReference"
+                      and "winrt/" in include
+                  ):
+                      group.remove(item)
+
+          android_refs = ET.SubElement(xml, "ItemGroup")
+
+          for name, path in (
+              (
+                  "Assembly-CSharp",
+                  "build/interop/Assembly-CSharp.dll"
+              ),
+              (
+                  "Il2CppInterop.Runtime",
+                  "build/interop/Il2CppInterop.Runtime.dll"
+              ),
+          ):
+              reference = ET.SubElement(
+                  android_refs,
+                  "Reference",
+                  {"Include": name}
+              )
+
+              ET.SubElement(
+                  reference,
+                  "HintPath"
+              ).text = str(Path(path).resolve())
+
+              ET.SubElement(
+                  reference,
+                  "Private"
+              ).text = "false"
+
+          ET.SubElement(
+              android_refs,
+              "PackageReference",
+              {
+                  "Include": "BepInEx.Unity.IL2CPP",
+                  "Version": "6.0.0-be.788",
+                  "PrivateAssets": "all",
+                  "ExcludeAssets": "runtime;native"
+              }
+          )
+
+          ET.indent(tree, space="  ")
+          tree.write(
+              project,
+              encoding="utf-8",
+              xml_declaration=True
+          )
+
+          print("Android Nocturne project prepared.")
+          PY
+
+      - name: Build NocturneMenu.dll
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          dotnet restore nocturne-src/src/Nocturne.csproj
+
+          dotnet build \
+            nocturne-src/src/Nocturne.csproj \
+            -c Release \
+            --no-restore
+
+          test -s \
+            nocturne-src/src/bin/Release/net10.0/NocturneMenu.dll
+
+      - name: Decode Starlight APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p build/apk
+
+          curl -L --fail --retry 3 \
+            -o build/apk/apktool.jar \
+            https://bitbucket.org/iBotPeaches/apktool/downloads/apktool_2.9.3.jar
+
+          java -jar build/apk/apktool.jar \
+            d \
+            -f \
+            build/starlight.apk \
+            -o build/apk/decoded
+
+      - name: Inject Nocturne into Starlight runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RUNTIME="$(
+            find build/apk/decoded \
+              -type f \
+              \( -name 'BepInEx-arm64.zip' -o -name 'BepInEx*.zip' \) \
+              | head -n 1
+          )"
+
+          if [ -z "$RUNTIME" ]; then
+            echo "ERROR: Starlight BepInEx runtime was not found."
+            exit 1
+          fi
+
+          echo "Using Starlight runtime: $RUNTIME"
+
+          mkdir -p build/runtime
+
+          cp "$RUNTIME" build/runtime/base.zip
+
+          mkdir -p build/runtime/unpacked
+
+          unzip -oq \
+            build/runtime/base.zip \
+            -d build/runtime/unpacked
+
+          mkdir -p build/runtime/unpacked/plugins
+
+          cp \
+            nocturne-src/src/bin/Release/net10.0/NocturneMenu.dll \
+            build/runtime/unpacked/plugins/NocturneMenu.dll
+
+          (
+            cd build/runtime/unpacked
+            zip -qr9 ../patched.zip .
+          )
+
+          cp \
+            build/runtime/patched.zip \
+            "$RUNTIME"
+
+      - name: Rebuild Starlight APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          java -jar build/apk/apktool.jar \
+            b \
+            build/apk/decoded \
+            -o build/unsigned.apk
+
+      - name: Zipalign and sign Starlight APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BUILD_TOOLS="$(
+            find "$ANDROID_HOME/build-tools" \
+              -mindepth 1 \
+              -maxdepth 1 \
+              -type d \
+              | sort -V \
+              | tail -n 1
+          )"
+
+          "$BUILD_TOOLS/zipalign" \
+            -f \
+            4 \
+            build/unsigned.apk \
+            build/aligned.apk
+
+          keytool -genkeypair \
+            -v \
+            -keystore build/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks build/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass android \
+            --out build/Nocturne-Starlight.apk \
+            build/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify \
+            build/Nocturne-Starlight.apk
+
+      - name: FINAL VERIFICATION - Must be Starlight
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -s build/Nocturne-Starlight.apk
+
+          if unzip -l build/Nocturne-Starlight.apk | grep -qi "fusionApp"; then
+            echo "ERROR: FusionCore detected in final APK."
+            exit 1
+          fi
+
+          echo "========================================"
+          echo "FINAL BUILD: STARLIGHT"
+          echo "========================================"
+
+          sha256sum build/Nocturne-Starlight.apk
+
+      - name: Upload Starlight APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-Starlight-APK
+          path: build/Nocturne-Starlight.apk
+          retention-days: 14
