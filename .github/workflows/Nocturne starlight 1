@@ -1,0 +1,418 @@
+name: Nocturne Android - Starlight Integrated
+
+on:
+  workflow_dispatch:
+
+env:
+  DOTNET_VERSION: '10.0.x'
+  STARLIGHT_URL: 'https://github.com/All-Of-Us-Mods/starlight-releases/releases/download/2320/starlight-2320.apk'
+  STARLIGHT_SHA256: 'a0dec1909f9d5dcf38a1ec72633fbb7afd33748e9aec84f93f7895b9d98bee9'
+  APK_NAME: 'Nocturne-Starlight-APK.apk'
+
+jobs:
+  build-starlight:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Install Android Tools
+        uses: android-actions/setup-android@v3
+
+      - name: Download Starlight 2.3.2
+        shell: bash
+        run: |
+          set -e
+          mkdir -p build
+          wget -q "$STARLIGHT_URL" -O build/starlight.apk
+
+          echo "$STARLIGHT_SHA256  build/starlight.apk" | sha256sum -c -
+
+          echo "Using Starlight 2.3.2 / release 2320"
+          unzip -l build/starlight.apk | head
+
+      - name: HARD CHECK - Never Build FusionCore
+        shell: bash
+        run: |
+          set -e
+
+          if [ -d "fusionApp" ]; then
+            echo "ERROR: fusionApp exists. This workflow must NOT build FusionCore."
+            exit 1
+          fi
+
+          if [ -f "gradlew" ]; then
+            echo "ERROR: FusionCore Gradle wrapper detected."
+            exit 1
+          fi
+
+          if grep -R "fusionApp:assemble" .github 2>/dev/null; then
+            echo "ERROR: FusionCore build command detected."
+            exit 1
+          fi
+
+          echo "PASS: FusionCore build path is not being used."
+
+      - name: Install APK Tools
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p build/tools
+
+          wget -q \
+            https://bitbucket.org/iBotPeaches/apktool/downloads/apktool_2.10.0.jar \
+            -O build/tools/apktool.jar
+
+          APKTOOL_JAR="$GITHUB_WORKSPACE/build/tools/apktool.jar"
+
+          java -jar "$APKTOOL_JAR" --version
+
+      - name: Decode Starlight APK
+        shell: bash
+        run: |
+          set -e
+
+          java -jar build/tools/apktool.jar \
+            d -f \
+            build/starlight.apk \
+            -o build/starlight-decoded
+
+          test -d build/starlight-decoded
+
+          echo "Starlight APK decoded successfully."
+
+      - name: Extract Starlight BepInEx Runtime
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p build/runtime
+
+          cd build/starlight-decoded
+
+          if [ -d "assets/BepInEx" ]; then
+            cp -a assets/BepInEx "$GITHUB_WORKSPACE/build/runtime/BepInEx"
+          elif [ -d "assets/BepInEx-arm64" ]; then
+            cp -a assets/BepInEx-arm64 "$GITHUB_WORKSPACE/build/runtime/BepInEx"
+          else
+            echo "ERROR: Could not find BepInEx runtime inside Starlight."
+            find assets -maxdepth 3 -type d | head -100
+            exit 1
+          fi
+
+          test -d "$GITHUB_WORKSPACE/build/runtime/BepInEx"
+
+          echo "Starlight BepInEx runtime extracted."
+
+      - name: Extract Nocturne Interop
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p build/interop
+
+          INTEROP_ZIP=$(find . -type f \
+            -name 'nocturne-full-interop*.zip' \
+            | head -n 1)
+
+          if [ -z "$INTEROP_ZIP" ]; then
+            echo "ERROR: nocturne-full-interop ZIP not found."
+            exit 1
+          fi
+
+          echo "Using: $INTEROP_ZIP"
+
+          unzip -q "$INTEROP_ZIP" -d build/interop
+
+          find build/interop -maxdepth 3 -type f | head -100
+
+      - name: Get Android Nocturne Source
+        shell: bash
+        run: |
+          set -e
+
+          git clone \
+            https://github.com/Veltrix-s/OnyxMenu.git \
+            build/nocturne-source
+
+          cd build/nocturne-source
+
+          git checkout 7779298c15553baeabab95d8ab92b369d3a3af14
+
+      - name: Patch Nocturne For Android
+        shell: bash
+        run: |
+          set -e
+
+          cd build/nocturne-source
+
+          echo "Patching Android incompatibilities..."
+
+          find . -type f -name '*.cs' -print0 | \
+            xargs -0 sed -i \
+            's/\[BepInProcess("Among Us.exe")\]//g'
+
+          find . -type f -name '*.cs' -print0 | \
+            xargs -0 sed -i \
+            's/NocturneDependencies\.Setup();/\/\/ Android: desktop dependency setup disabled/g'
+
+          find . -type f -name '*.cs' -print0 | \
+            xargs -0 sed -i \
+            's/NocturneDependencies\.Flush();/\/\/ Android: desktop dependency flush disabled/g'
+
+          find . -type f -name '*.cs' -print0 | \
+            xargs -0 sed -i \
+            '/NocturneMusicPlayer/d'
+
+          find . -type f -name '*.cs' -print0 | \
+            xargs -0 sed -i \
+            '/NocturneDiscordPresence/d'
+
+          find . -type f -name '*.cs' -print0 | \
+            xargs -0 sed -i \
+            's/box\.caretPos/cur.Length/g'
+
+          find . -type f -name '*.cs' -print0 | \
+            xargs -0 sed -i \
+            's/PlayerPoster\.W/300f/g'
+
+          find . -type f -name '*.csproj' -print0 | \
+            xargs -0 sed -i \
+            's/net[0-9.]*;/net10.0;/g'
+
+          find . -type f -name '*.csproj' -print0 | \
+            xargs -0 sed -i \
+            's/net[0-9.]*<\/TargetFramework>/net10.0<\/TargetFramework>/g'
+
+          echo "Android patch complete."
+
+      - name: Add Android Build Configuration
+        shell: bash
+        run: |
+          set -e
+
+          CSPROJ=$(find build/nocturne-source \
+            -maxdepth 4 \
+            -name '*.csproj' \
+            | head -n 1)
+
+          if [ -z "$CSPROJ" ]; then
+            echo "ERROR: No Nocturne csproj found."
+            exit 1
+          fi
+
+          echo "Project: $CSPROJ"
+
+          if ! grep -q 'NOCTURNE_ANDROID' "$CSPROJ"; then
+            sed -i \
+              's#<PropertyGroup>#<PropertyGroup>\n    <DefineConstants>$(DefineConstants);NOCTURNE_ANDROID</DefineConstants>#' \
+              "$CSPROJ"
+          fi
+
+          if ! grep -q 'BepInEx' "$CSPROJ"; then
+            cat >> "$CSPROJ" <<'EOF'
+
+<ItemGroup>
+  <Reference Include="BepInEx">
+    <HintPath>$(BepInExPath)/BepInEx.dll</HintPath>
+    <Private>false</Private>
+  </Reference>
+</ItemGroup>
+EOF
+          fi
+
+      - name: Locate BepInEx DLLs
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p build/refs
+
+          find build/runtime/BepInEx \
+            -type f \
+            \( -name '*.dll' -o -name '*.csproj' \) \
+            | head -100
+
+          find build/runtime/BepInEx \
+            -type f \
+            -name 'BepInEx.dll' \
+            -exec cp {} build/refs/ \;
+
+          if [ ! -f build/refs/BepInEx.dll ]; then
+            echo "ERROR: BepInEx.dll not found."
+            exit 1
+          fi
+
+      - name: Build Nocturne DLL
+        shell: bash
+        run: |
+          set -e
+
+          CSPROJ=$(find build/nocturne-source \
+            -maxdepth 4 \
+            -name '*.csproj' \
+            | head -n 1)
+
+          export BepInExPath="$GITHUB_WORKSPACE/build/refs"
+
+          dotnet restore "$CSPROJ"
+
+          dotnet build "$CSPROJ" \
+            -c Release \
+            -o "$GITHUB_WORKSPACE/build/nocturne-build"
+
+          DLL=$(find build/nocturne-build \
+            -maxdepth 1 \
+            -type f \
+            -name '*.dll' \
+            | head -n 1)
+
+          if [ -z "$DLL" ]; then
+            echo "ERROR: No managed DLL was produced."
+            exit 1
+          fi
+
+          echo "Built: $DLL"
+
+          cp "$DLL" build/NocturneMenu.dll
+
+      - name: Inject Nocturne Into Starlight
+        shell: bash
+        run: |
+          set -e
+
+          PLUGIN_DIR="build/runtime/BepInEx/plugins"
+
+          mkdir -p "$PLUGIN_DIR"
+
+          cp build/NocturneMenu.dll "$PLUGIN_DIR/NocturneMenu.dll"
+
+          test -f "$PLUGIN_DIR/NocturneMenu.dll"
+
+          echo "Injected NocturneMenu.dll into Starlight BepInEx."
+
+      - name: Put Modified BepInEx Runtime Back Into Starlight
+        shell: bash
+        run: |
+          set -e
+
+          rm -rf build/starlight-decoded/assets/BepInEx
+          cp -a build/runtime/BepInEx \
+            build/starlight-decoded/assets/BepInEx
+
+          test -f \
+            build/starlight-decoded/assets/BepInEx/plugins/NocturneMenu.dll
+
+      - name: Rebuild Starlight APK
+        shell: bash
+        run: |
+          set -e
+
+          java -jar build/tools/apktool.jar \
+            b build/starlight-decoded \
+            -o build/starlight-unsigned.apk
+
+          test -f build/starlight-unsigned.apk
+
+      - name: Zipalign Starlight APK
+        shell: bash
+        run: |
+          set -e
+
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" \
+            -mindepth 1 \
+            -maxdepth 1 \
+            -type d \
+            | sort -V \
+            | tail -n 1)
+
+          "$BUILD_TOOLS_DIR/zipalign" \
+            -f -v 4 \
+            build/starlight-unsigned.apk \
+            build/starlight-aligned.apk
+
+      - name: Sign Starlight APK
+        shell: bash
+        run: |
+          set -e
+
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" \
+            -mindepth 1 \
+            -maxdepth 1 \
+            -type d \
+            | sort -V \
+            | tail -n 1)
+
+          if [ ! -f build/debug.keystore ]; then
+            keytool -genkeypair \
+              -v \
+              -keystore build/debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks build/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "build/${{ env.APK_NAME }}" \
+            build/starlight-aligned.apk
+
+          "$BUILD_TOOLS_DIR/apksigner" verify \
+            --verbose \
+            "build/${{ env.APK_NAME }}"
+
+      - name: FINAL CHECK - Confirm This Is Starlight
+        shell: bash
+        run: |
+          set -e
+
+          echo "Checking final APK..."
+
+          unzip -l "build/${{ env.APK_NAME }}" \
+            | grep -i 'starlight\|BepInEx' \
+            | head -50 || true
+
+          if unzip -l "build/${{ env.APK_NAME }}" \
+            | grep -q 'fusionApp'; then
+            echo "ERROR: fusionApp found in final APK."
+            exit 1
+          fi
+
+          if unzip -l "build/${{ env.APK_NAME }}" \
+            | grep -q 'NocturneMenu.dll'; then
+            echo "PASS: NocturneMenu.dll is inside final APK."
+          else
+            echo "ERROR: NocturneMenu.dll missing."
+            exit 1
+          fi
+
+          echo "PASS: Final APK is Starlight-based."
+          echo "PASS: FusionCore fusionApp was not used."
+
+      - name: Upload Starlight APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-Starlight-APK
+          path: build/${{ env.APK_NAME }}
+          retention-days: 14
