@@ -1,134 +1,785 @@
-name: Android CI
+name: Build Standalone AU Loader Host APK
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - "*"
   workflow_dispatch:
+    inputs:
+      bepinex_version:
+        description: 'BepInEx.Unity.IL2CPP version (from nuget.bepinex.dev)'
+        required: false
+        default: '6.0.0-be.793'
+      interop_version:
+        description: 'Il2CppInterop.Runtime version'
+        required: false
+        default: '1.5.3'
 
-permissions:
-  contents: write
-
-concurrency:
-  group: fusioncore-android-${{ github.ref }}
-  cancel-in-progress: true
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
 
 jobs:
-  build:
+  build-host-apk:
+    name: Build AULoaderHost APK (CoreCLR + BepInEx + Adapter + App)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
         with:
-          fetch-depth: 1
+          dotnet-version: '8.0.x'
 
-      # This exact historical commit contains the verified Java source.
-      # Do not replace it with commit 9ab574a...; that copy is corrupted.
-      - name: Restore verified BootstrapActivity.java
-        shell: bash
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Native, Adapter & Android Host App Sources
         run: |
-          set -euo pipefail
+          mkdir -p native/src src/AU.Android.Shims src/AU.Android.Preloader
+          mkdir -p host-app/app/src/main/java/com/auloader/host
+          mkdir -p host-app/app/src/main/java/com/auloader/bootstrap
+          mkdir -p host-app/app/src/main/res/layout
+          mkdir -p host-app/app/src/main/jniLibs/arm64-v8a
+          mkdir -p host-app/app/src/main/assets/bepinex_bundle/dotnet
+          mkdir -p host-app/app/src/main/assets/bepinex_bundle/plugins
 
-          SOURCE_URL="https://raw.githubusercontent.com/modern29/FusionCore/af005a17a439226176ab49efe6db7223dd31dbc7/fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
-          TARGET="fusionApp/src/main/java/dev/allofus/fusioncore/BootstrapActivity.java"
-          EXPECTED_BLOB_SHA="1b305468aa2ec6d0a53cc2ff9a197ed0f25930bb"
+          cat << 'EOF' > native/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22.1)
+          project(au_doorstop LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          add_library(au_doorstop SHARED src/main.cpp)
+          find_library(log-lib log)
+          find_library(android-lib android)
+          target_link_libraries(au_doorstop ${log-lib} ${android-lib} dl)
+          EOF
 
-          mkdir -p "$(dirname "$TARGET")"
-          curl --fail --location --silent --show-error --retry 3 "$SOURCE_URL" --output "$TARGET"
+          cat << 'EOF' > native/src/main.cpp
+          #include <jni.h>
+          #include <android/log.h>
+          #include <android/asset_manager.h>
+          #include <android/asset_manager_jni.h>
+          #include <dlfcn.h>
+          #include <sys/stat.h>
+          #include <cerrno>
+          #include <cstdlib>
+          #include <fstream>
+          #include <string>
 
-          test -s "$TARGET"
-          ACTUAL_BLOB_SHA="$(git hash-object "$TARGET")"
-          if [[ "$ACTUAL_BLOB_SHA" != "$EXPECTED_BLOB_SHA" ]]; then
-            echo "::error::Restored BootstrapActivity.java does not match the verified Git blob."
-            echo "Expected: $EXPECTED_BLOB_SHA"
-            echo "Actual:   $ACTUAL_BLOB_SHA"
-            exit 1
-          fi
+          #define LOG_TAG "AUDoorstop"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-          if grep -Eq '^(name|on|jobs|steps):[[:space:]]' "$TARGET"; then
-            echo "::error::YAML workflow content was found in BootstrapActivity.java."
-            exit 1
-          fi
+          namespace {
+          using hostfxr_init_fn = int (*)(const char*, const void*, void**);
+          using hostfxr_del_fn = int (*)(void*, int, void**);
+          using hostfxr_close_fn = int (*)(void*);
+          using load_asm_fn = int (*)(const char*, const char*, const char*, const char*, void*, void**);
 
-          grep -Fqx 'package dev.allofus.fusioncore;' "$TARGET"
-          grep -Eq 'public[[:space:]]+class[[:space:]]+BootstrapActivity[[:space:]]+extends[[:space:]]+AppCompatActivity' "$TARGET"
+          bool EnsureDir(const std::string& path) {
+              struct stat st{};
+              if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+              size_t pos = 0;
+              while ((pos = path.find('/', pos + 1)) != std::string::npos)
+                  mkdir(path.substr(0, pos).c_str(), 0755);
+              return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
+          }
 
-          echo "Verified BootstrapActivity.java restored from the approved source commit."
-          head -n 5 "$TARGET"
+          void CopyAssets(AAssetManager* mgr, const std::string& assetDir, const std::string& destDir) {
+              EnsureDir(destDir);
+              AAssetDir* dir = AAssetManager_openDir(mgr, assetDir.c_str());
+              if (!dir) return;
+              const char* f = nullptr;
+              while ((f = AAssetDir_getNextFileName(dir)) != nullptr) {
+                  std::string outPath = destDir + "/" + f;
+                  struct stat st{};
+                  if (stat(outPath.c_str(), &st) == 0 && st.st_size > 0) continue;
+                  AAsset* a = AAssetManager_open(mgr, (assetDir + "/" + f).c_str(), AASSET_MODE_STREAMING);
+                  if (a) {
+                      std::ofstream out(outPath, std::ios::binary);
+                      char buf[16384]; int n = 0;
+                      while ((n = AAsset_read(a, buf, sizeof(buf))) > 0) out.write(buf, n);
+                      AAsset_close(a);
+                  }
+              }
+              AAssetDir_close(dir);
+          }
 
-      - name: Verify Android Gradle project structure
-        shell: bash
+          void WriteLog(const std::string& logPath, const std::string& msg) {
+              std::ofstream out(logPath, std::ios::app);
+              out << msg << "\n";
+              LOGI("%s", msg.c_str());
+          }
+          }
+
+          extern "C" JNIEXPORT jstring JNICALL
+          Java_com_auloader_bootstrap_DoorstopBridge_nativeInit(
+              JNIEnv* env, jclass, jobject am, jstring fStr, jstring eStr, jstring gameLibDirStr) {
+
+              const char* fc = env->GetStringUTFChars(fStr, nullptr);
+              const char* ec = env->GetStringUTFChars(eStr, nullptr);
+              const char* gc = env->GetStringUTFChars(gameLibDirStr, nullptr);
+              std::string files = fc ? fc : "";
+              std::string ext = ec ? ec : files;
+              std::string gameLibs = gc ? gc : "";
+              if (fc) env->ReleaseStringUTFChars(fStr, fc);
+              if (ec) env->ReleaseStringUTFChars(eStr, ec);
+              if (gc) env->ReleaseStringUTFChars(gameLibDirStr, gc);
+
+              std::string dotnetDir = files + "/dotnet";
+              std::string root = files + "/BepInEx";
+              std::string pcMods = ext + "/BepInEx/pc_mods";
+              std::string adapted = root + "/plugins/_adapted";
+              std::string logPath = ext + "/BepInEx/loader.log";
+
+              EnsureDir(dotnetDir);
+              EnsureDir(root + "/plugins");
+              EnsureDir(adapted);
+              EnsureDir(pcMods);
+
+              if (am) {
+                  if (auto* mgr = AAssetManager_fromJava(env, am)) {
+                      CopyAssets(mgr, "bepinex_bundle/dotnet", dotnetDir);
+                      CopyAssets(mgr, "bepinex_bundle/plugins", root + "/plugins");
+                  }
+              }
+
+              setenv("DOTNET_ROOT", dotnetDir.c_str(), 1);
+              setenv("AU_LOADER_ROOT", root.c_str(), 1);
+              setenv("AU_PC_MODS_DIR", pcMods.c_str(), 1);
+              setenv("AU_ADAPTED_MODS_DIR", adapted.c_str(), 1);
+              setenv("AU_PERSISTENT_DATA", ext.c_str(), 1);
+              setenv("AU_GAME_LIB_DIR", gameLibs.c_str(), 1);
+
+              WriteLog(logPath, "[AUDoorstop] Staged CoreCLR + BepInEx. GameLibs=" + gameLibs);
+
+              std::string fxrPath = dotnetDir + "/libhostfxr.so";
+              void* fxr = dlopen(fxrPath.c_str(), RTLD_NOW | RTLD_GLOBAL);
+              if (!fxr) {
+                  WriteLog(logPath, std::string("[AUDoorstop] dlopen libhostfxr.so failed: ") + dlerror());
+                  return env->NewStringUTF("libhostfxr.so load error (check loader.log)");
+              }
+
+              auto init_fn = reinterpret_cast<hostfxr_init_fn>(dlsym(fxr, "hostfxr_initialize_for_runtime_config"));
+              auto del_fn = reinterpret_cast<hostfxr_del_fn>(dlsym(fxr, "hostfxr_get_runtime_delegate"));
+              auto close_fn = reinterpret_cast<hostfxr_close_fn>(dlsym(fxr, "hostfxr_close"));
+              if (!init_fn || !del_fn || !close_fn) {
+                  WriteLog(logPath, "[AUDoorstop] Missing hostfxr symbols.");
+                  return env->NewStringUTF("hostfxr symbols missing");
+              }
+
+              std::string cfg = dotnetDir + "/AU.Android.Preloader.runtimeconfig.json";
+              void* cxt = nullptr;
+              int initRc = init_fn(cfg.c_str(), nullptr, &cxt);
+              if (initRc != 0 || !cxt) {
+                  WriteLog(logPath, "[AUDoorstop] hostfxr_initialize_for_runtime_config failed: " + std::to_string(initRc));
+                  return env->NewStringUTF("CoreCLR init failed (check loader.log)");
+              }
+
+              void* raw = nullptr;
+              int rc = del_fn(cxt, 5, &raw);
+              close_fn(cxt);
+              if (rc != 0 || !raw) {
+                  WriteLog(logPath, "[AUDoorstop] hostfxr_get_runtime_delegate failed: " + std::to_string(rc));
+                  return env->NewStringUTF("CoreCLR delegate failed");
+              }
+
+              auto load_asm = reinterpret_cast<load_asm_fn>(raw);
+              using entry_fn = void (*)(const char*, const char*);
+              entry_fn entry = nullptr;
+              std::string preloaderDll = dotnetDir + "/AU.Android.Preloader.dll";
+              int loadRc = load_asm(preloaderDll.c_str(),
+                  "AU.Android.Preloader.Bootstrap, AU.Android.Preloader", "Initialize", nullptr, nullptr,
+                  reinterpret_cast<void**>(&entry));
+
+              if (loadRc == 0 && entry) {
+                  entry(pcMods.c_str(), adapted.c_str());
+                  WriteLog(logPath, "[AUDoorstop] PC DLL adaptation completed.");
+                  return env->NewStringUTF("OK");
+              }
+
+              WriteLog(logPath, "[AUDoorstop] Failed to load AU.Android.Preloader.Bootstrap: " + std::to_string(loadRc));
+              return env->NewStringUTF("Preloader load failed (check loader.log)");
+          }
+          EOF
+
+          cat << 'EOF' > src/AU.Android.Shims/AU.Android.Shims.csproj
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net8.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+            </PropertyGroup>
+          </Project>
+          EOF
+
+          cat << 'EOF' > src/AU.Android.Shims/TouchInputShim.cs
+          using System.Collections.Concurrent;
+          namespace AU.Android.Shims;
+          public static class TouchInputShim
+          {
+              private static readonly ConcurrentDictionary<int, bool> _held = new();
+              private static readonly ConcurrentDictionary<int, bool> _down = new();
+              private static readonly ConcurrentDictionary<int, bool> _up = new();
+              public static bool GetKeyDown(int keyCode) => _down.TryRemove(keyCode, out var v) && v;
+              public static bool GetKey(int keyCode) => _held.TryGetValue(keyCode, out var v) && v;
+              public static bool GetKeyUp(int keyCode) => _up.TryRemove(keyCode, out var v) && v;
+              public static bool IsVirtualKeyCodeActive(int vk) => GetKeyDown(vk) || GetKey(vk);
+              public static void TriggerTap(int keyCode) { _down[keyCode] = true; _held[keyCode] = true; }
+          }
+          EOF
+
+          cat << 'EOF' > src/AU.Android.Shims/Win32Compat.cs
+          using System.Diagnostics;
+          namespace AU.Android.Shims;
+          public static class Win32Compat
+          {
+              public static short GetAsyncKeyState(int vKey) => TouchInputShim.IsVirtualKeyCodeActive(vKey) ? unchecked((short)0x8001) : (short)0;
+              public static short GetKeyState(int vKey) => GetAsyncKeyState(vKey);
+              public static int MessageBoxW(IntPtr h, string t, string c, uint tp) { Console.WriteLine($"[{c}] {t}"); return 1; }
+              public static int MessageBoxA(IntPtr h, string t, string c, uint tp) => MessageBoxW(h, t, c, tp);
+              public static IntPtr GetModuleHandleW(string? m) => new(1);
+              public static IntPtr LoadLibraryW(string l) => IntPtr.Zero;
+              public static bool FreeLibrary(IntPtr h) => true;
+              public static uint GetCurrentProcessId() => (uint)Environment.ProcessId;
+              public static bool QueryPerformanceCounter(out long c) { c = Stopwatch.GetTimestamp(); return true; }
+              public static bool IsWindows() => true;
+          }
+          EOF
+
+          cat << 'EOF' > src/AU.Android.Shims/PathCompat.cs
+          namespace AU.Android.Shims;
+          public static class PathCompat
+          {
+              public static string ModDataRoot
+              {
+                  get
+                  {
+                      var b = Environment.GetEnvironmentVariable("AU_PERSISTENT_DATA") ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                      var d = Path.Combine(b, "BepInEx", "mod_data");
+                      Directory.CreateDirectory(d);
+                      return d;
+                  }
+              }
+              public static string RewritePath(string? p)
+              {
+                  if (string.IsNullOrWhiteSpace(p)) return ModDataRoot;
+                  var n = p.Replace('\\', '/');
+                  if (n.Length >= 2 && char.IsLetter(n[0]) && n[1] == ':')
+                      return Path.Combine(ModDataRoot, n[2..].TrimStart('/'));
+                  if (n.Contains("%APPDATA%", StringComparison.OrdinalIgnoreCase))
+                      return Path.Combine(ModDataRoot, n.Replace("%APPDATA%", "", StringComparison.OrdinalIgnoreCase).TrimStart('/'));
+                  return n;
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/AU.Android.Preloader/AU.Android.Preloader.csproj
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net8.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+              <BepInExVersion Condition="'$(BepInExVersion)' == ''">6.0.0-be.793</BepInExVersion>
+              <InteropVersion Condition="'$(InteropVersion)' == ''">1.5.3</InteropVersion>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="Mono.Cecil" Version="0.11.5" />
+              <PackageReference Include="BepInEx.Unity.IL2CPP" Version="$(BepInExVersion)" />
+              <PackageReference Include="Il2CppInterop.Runtime" Version="$(InteropVersion)" />
+              <ProjectReference Include="..\AU.Android.Shims\AU.Android.Shims.csproj" />
+            </ItemGroup>
+          </Project>
+          EOF
+
+          cat << 'EOF' > src/AU.Android.Preloader/Bootstrap.cs
+          using System.Runtime.InteropServices;
+          namespace AU.Android.Preloader;
+          public static class Bootstrap
+          {
+              [UnmanagedCallersOnly]
+              public static void Initialize(IntPtr pcDirPtr, IntPtr outDirPtr)
+              {
+                  var pc = Marshal.PtrToStringUTF8(pcDirPtr) ?? Path.Combine(AppContext.BaseDirectory, "pc_mods");
+                  var outDir = Marshal.PtrToStringUTF8(outDirPtr) ?? Path.Combine(AppContext.BaseDirectory, "_adapted");
+                  new AdapterPatcher().AdaptDirectory(pc, outDir);
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/AU.Android.Preloader/AdapterPatcher.cs
+          using System.Reflection;
+          using AU.Android.Shims;
+          using Mono.Cecil;
+          using Mono.Cecil.Cil;
+
+          namespace AU.Android.Preloader;
+
+          public sealed class AdapterPatcher
+          {
+              private static readonly HashSet<string> WinDlls = new(StringComparer.OrdinalIgnoreCase)
+                  { "user32", "user32.dll", "kernel32", "kernel32.dll", "winmm", "winmm.dll" };
+
+              public void AdaptDirectory(string pcDir, string outDir)
+              {
+                  Directory.CreateDirectory(pcDir);
+                  Directory.CreateDirectory(outDir);
+                  foreach (var dll in Directory.EnumerateFiles(pcDir, "*.dll"))
+                      AdaptSingle(dll, Path.Combine(outDir, Path.GetFileName(dll)));
+              }
+
+              public bool AdaptSingle(string src, string dst)
+              {
+                  using var asm = AssemblyDefinition.ReadAssembly(src);
+                  var mod = asm.MainModule;
+                  var pinvokes = new Dictionary<MethodDefinition, MethodReference>();
+                  foreach (var t in mod.GetTypes())
+                      foreach (var m in t.Methods)
+                          if (m.IsPInvokeImpl && m.PInvokeInfo?.Module != null && WinDlls.Contains(m.PInvokeInfo.Module.Name))
+                              if (typeof(Win32Compat).GetMethod(m.Name, BindingFlags.Public | BindingFlags.Static) is { } target)
+                                  pinvokes[m] = mod.ImportReference(target);
+
+                  var getKeyDown = mod.ImportReference(typeof(TouchInputShim).GetMethod(nameof(TouchInputShim.GetKeyDown))!);
+                  var getKey = mod.ImportReference(typeof(TouchInputShim).GetMethod(nameof(TouchInputShim.GetKey))!);
+                  var getKeyUp = mod.ImportReference(typeof(TouchInputShim).GetMethod(nameof(TouchInputShim.GetKeyUp))!);
+                  var rewritePath = mod.ImportReference(typeof(PathCompat).GetMethod(nameof(PathCompat.RewritePath))!);
+
+                  foreach (var t in mod.GetTypes())
+                  {
+                      foreach (var m in t.Methods)
+                      {
+                          if (!m.HasBody) continue;
+                          var il = m.Body.GetILProcessor();
+                          foreach (var ins in m.Body.Instructions.ToArray())
+                          {
+                              if (ins.OpCode == OpCodes.Ldstr && ins.Operand is string s &&
+                                  ((s.Length >= 3 && char.IsLetter(s[0]) && s[1] == ':') || s.Contains("%APPDATA%", StringComparison.OrdinalIgnoreCase)))
+                                  il.InsertAfter(ins, il.Create(OpCodes.Call, rewritePath));
+                              else if ((ins.OpCode == OpCodes.Call || ins.OpCode == OpCodes.Callvirt) && ins.Operand is MethodReference mr)
+                              {
+                                  if (mr.Resolve() is MethodDefinition md && pinvokes.TryGetValue(md, out var rep))
+                                  { ins.OpCode = OpCodes.Call; ins.Operand = rep; }
+                                  else if (mr.DeclaringType.FullName == "UnityEngine.Input" && mr.Parameters.Count == 1)
+                                  {
+                                      var tgt = mr.Name switch { "GetKeyDown" => getKeyDown, "GetKey" => getKey, "GetKeyUp" => getKeyUp, _ => null };
+                                      if (tgt != null) { ins.OpCode = OpCodes.Call; ins.Operand = tgt; }
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  foreach (var kv in pinvokes)
+                  {
+                      kv.Key.IsPInvokeImpl = false; kv.Key.PInvokeInfo = null;
+                      kv.Key.Body = new Mono.Cecil.Cil.MethodBody(kv.Key);
+                      var il = kv.Key.Body.GetILProcessor();
+                      foreach (var p in kv.Key.Parameters) il.Emit(OpCodes.Ldarg, p);
+                      il.Emit(OpCodes.Call, kv.Value);
+                      il.Emit(OpCodes.Ret);
+                  }
+                  asm.Write(dst);
+                  return true;
+              }
+          }
+          EOF
+
+          cat << 'EOF' > host-app/settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AULoaderHost"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > host-app/build.gradle
+          plugins {
+              id 'com.android.application' version '8.3.2' apply false
+          }
+          EOF
+
+          cat << 'EOF' > host-app/gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          EOF
+
+          cat << 'EOF' > host-app/app/build.gradle
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.auloader.host'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.auloader.host'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 2
+                  versionName '1.1.0'
+                  ndk {
+                      abiFilters 'arm64-v8a'
+                  }
+              }
+
+              aaptOptions {
+                  noCompress 'dll', 'so', 'json'
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+              implementation 'com.google.android.material:material:1.11.0'
+          }
+          EOF
+
+          cat << 'EOF' > host-app/app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <package android:name="com.innersloth.spacemafia" />
+              </queries>
+
+              <application
+                  android:allowBackup="true"
+                  android:extractNativeLibs="true"
+                  android:label="AU DLL Loader"
+                  android:theme="@style/Theme.Material3.DayNight.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > host-app/app/src/main/java/com/auloader/bootstrap/DoorstopBridge.java
+          package com.auloader.bootstrap;
+
+          import android.content.Context;
+          import android.content.res.AssetManager;
+          import java.io.File;
+
+          public final class DoorstopBridge {
+              static {
+                  System.loadLibrary("au_doorstop");
+              }
+
+              public static String init(Context context, String gameNativeLibDir) {
+                  File files = context.getFilesDir();
+                  File ext = context.getExternalFilesDir(null);
+                  String extPath = (ext != null) ? ext.getAbsolutePath() : files.getAbsolutePath();
+                  return nativeInit(context.getAssets(), files.getAbsolutePath(), extPath, gameNativeLibDir);
+              }
+
+              public static native String nativeInit(
+                  AssetManager assetManager,
+                  String filesDir,
+                  String externalFilesDir,
+                  String gameNativeLibDir);
+          }
+          EOF
+
+          cat << 'EOF' > host-app/app/src/main/java/com/auloader/host/MainActivity.java
+          package com.auloader.host;
+
+          import android.content.Intent;
+          import android.content.pm.ApplicationInfo;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.OpenableColumns;
+          import android.widget.Button;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import androidx.activity.result.ActivityResultLauncher;
+          import androidx.activity.result.contract.ActivityResultContracts;
+          import androidx.appcompat.app.AlertDialog;
+          import androidx.appcompat.app.AppCompatActivity;
+          import com.auloader.bootstrap.DoorstopBridge;
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.FileReader;
+          import java.io.InputStream;
+
+          public class MainActivity extends AppCompatActivity {
+              private static final String AMONG_US_PKG = "com.innersloth.spacemafia";
+              private TextView statusText;
+              private TextView modsListText;
+              private String gameLibDir = "";
+
+              private final ActivityResultLauncher<String[]> pickDllLauncher =
+                  registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
+                      if (uri != null) importDll(uri);
+                  });
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  setContentView(R.layout.activity_main);
+
+                  statusText = findViewById(R.id.statusText);
+                  modsListText = findViewById(R.id.modsListText);
+                  Button btnImport = findViewById(R.id.btnImportDll);
+                  Button btnLaunch = findViewById(R.id.btnLaunch);
+                  Button btnLogs = findViewById(R.id.btnLogs);
+
+                  detectAmongUs();
+                  new Thread(() -> {
+                      String res = DoorstopBridge.init(this, gameLibDir);
+                      runOnUiThread(() -> {
+                          statusText.append("\nRuntime: " + res);
+                          refreshModsList();
+                      });
+                  }).start();
+
+                  btnImport.setOnClickListener(v -> pickDllLauncher.launch(new String[]{"*/*"}));
+                  btnLaunch.setOnClickListener(v -> launchAmongUs());
+                  btnLogs.setOnClickListener(v -> showLogsDialog());
+              }
+
+              private void detectAmongUs() {
+                  try {
+                      ApplicationInfo info = getPackageManager().getApplicationInfo(AMONG_US_PKG, 0);
+                      gameLibDir = info.nativeLibraryDir != null ? info.nativeLibraryDir : "";
+                      long verCode = getPackageManager().getPackageInfo(AMONG_US_PKG, 0).getLongVersionCode();
+                      statusText.setText("Among Us detected (build " + verCode + ")");
+                  } catch (PackageManager.NameNotFoundException e) {
+                      statusText.setText("Among Us is not installed.\nInstall Among Us from Google Play first.");
+                  }
+              }
+
+              private File getBaseExtDir() {
+                  File ext = getExternalFilesDir(null);
+                  return ext != null ? ext : getFilesDir();
+              }
+
+              private File getPcModsDir() {
+                  File dir = new File(getBaseExtDir(), "BepInEx/pc_mods");
+                  if (!dir.exists()) dir.mkdirs();
+                  return dir;
+              }
+
+              private void importDll(Uri uri) {
+                  String name = "mod_" + System.currentTimeMillis() + ".dll";
+                  try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+                      if (cursor != null && cursor.moveToFirst()) {
+                          int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (idx >= 0) name = cursor.getString(idx);
+                      }
+                  }
+                  if (!name.toLowerCase().endsWith(".dll")) {
+                      Toast.makeText(this, "Please select a PC .dll mod file", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  File out = new File(getPcModsDir(), name);
+                  try (InputStream in = getContentResolver().openInputStream(uri);
+                       FileOutputStream fos = new FileOutputStream(out)) {
+                      byte[] buf = new byte[8192];
+                      int len;
+                      while ((len = in.read(buf)) > 0) fos.write(buf, 0, len);
+                      Toast.makeText(this, "Imported " + name + " — adapting...", Toast.LENGTH_SHORT).show();
+                      new Thread(() -> {
+                          String res = DoorstopBridge.init(this, gameLibDir);
+                          runOnUiThread(() -> {
+                              Toast.makeText(this, "Adapter: " + res, Toast.LENGTH_SHORT).show();
+                              refreshModsList();
+                          });
+                      }).start();
+                  } catch (Exception ex) {
+                      Toast.makeText(this, "Import failed: " + ex.getMessage(), Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private void refreshModsList() {
+                  File[] files = getPcModsDir().listFiles((d, n) -> n.toLowerCase().endsWith(".dll"));
+                  if (files == null || files.length == 0) {
+                      modsListText.setText("No PC .dll mods added yet.\nTap 'Import PC .dll Mod' above.");
+                      return;
+                  }
+                  File adaptedDir = new File(getFilesDir(), "BepInEx/plugins/_adapted");
+                  StringBuilder sb = new StringBuilder();
+                  for (File f : files) {
+                      boolean adapted = new File(adaptedDir, f.getName()).exists();
+                      sb.append("• ").append(f.getName())
+                        .append(adapted ? "  [Adapted ✓]" : "  [Pending]")
+                        .append("\n");
+                  }
+                  modsListText.setText(sb.toString().trim());
+              }
+
+              private void showLogsDialog() {
+                  File logFile = new File(getBaseExtDir(), "BepInEx/loader.log");
+                  StringBuilder sb = new StringBuilder();
+                  if (logFile.exists()) {
+                      try (BufferedReader br = new BufferedReader(new FileReader(logFile))) {
+                          String line;
+                          while ((line = br.readLine()) != null) sb.append(line).append("\n");
+                      } catch (Exception e) {
+                          sb.append("Error reading log: ").append(e.getMessage());
+                      }
+                  } else {
+                      sb.append("No loader.log yet.");
+                  }
+                  new AlertDialog.Builder(this)
+                      .setTitle("Loader Logs")
+                      .setMessage(sb.toString())
+                      .setPositiveButton("Close", null)
+                      .show();
+              }
+
+              private void launchAmongUs() {
+                  Intent launch = getPackageManager().getLaunchIntentForPackage(AMONG_US_PKG);
+                  if (launch == null) {
+                      Toast.makeText(this, "Install Among Us from Google Play first", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  startActivity(launch);
+              }
+          }
+          EOF
+
+          cat << 'EOF' > host-app/app/src/main/res/layout/activity_main.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent">
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical"
+                  android:padding="24dp">
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="AU PC-to-Android Mod Loader"
+                      android:textSize="22sp"
+                      android:textStyle="bold"
+                      android:paddingBottom="12dp" />
+
+                  <TextView
+                      android:id="@+id/statusText"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Checking Among Us..."
+                      android:paddingBottom="16dp" />
+
+                  <Button
+                      android:id="@+id/btnImportDll"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Import PC .dll Mod" />
+
+                  <Button
+                      android:id="@+id/btnLaunch"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:text="Launch Among Us" />
+
+                  <Button
+                      android:id="@+id/btnLogs"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:text="View Loader Logs" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Imported PC Mods:"
+                      android:textStyle="bold"
+                      android:paddingTop="20dp"
+                      android:paddingBottom="8dp" />
+
+                  <TextView
+                      android:id="@+id/modsListText"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="None" />
+              </LinearLayout>
+          </ScrollView>
+          EOF
+
+      - name: Build Native ARM64 Bootstrap
         run: |
-          set -euo pipefail
-          test -f settings.gradle.kts
-          test -f build.gradle.kts
-          test -f fusionApp/build.gradle.kts
-          test -f gradlew
-          test -f gradle/wrapper/gradle-wrapper.properties
-          grep -Fq 'include(":fusionApp")' settings.gradle.kts
-          grep -Fq 'namespace = "dev.allofus.fusioncore"' fusionApp/build.gradle.kts
-          chmod +x ./gradlew
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v5
-
-      - name: Build FusionCore debug APK
-        run: ./gradlew :fusionApp:assembleDebug --stacktrace
-
-      - name: Upload FusionCore debug APK
-        uses: actions/upload-artifact@v6
-        with:
-          name: fusioncore-debug-${{ github.run_number }}
-          path: fusionApp/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 14
-
-      # Keep the existing tag/release flow: signed release APK + GitHub Release.
-      - name: Decode release keystore
-        if: github.ref_type == 'tag'
-        shell: bash
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${KEYSTORE_BASE64:-}" ]]; then
-            echo "::error::KEYSTORE_BASE64 secret is required for tag builds."
-            exit 1
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK_PATH" ] && [ -d "${ANDROID_HOME}/ndk" ]; then
+            NDK_PATH=$(ls -d "${ANDROID_HOME}/ndk"/* | sort -V | tail -n 1)
           fi
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/keystore.jks"
-          test -s "$RUNNER_TEMP/keystore.jks"
+          cmake -S native -B native/build-arm64 \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build native/build-arm64 --parallel
+          cp native/build-arm64/libau_doorstop.so host-app/app/src/main/jniLibs/arm64-v8a/
 
-      - name: Build FusionCore release APK
-        if: github.ref_type == 'tag'
-        run: ./gradlew :fusionApp:assembleRelease --stacktrace
-        env:
-          KEYSTORE_PATH: ${{ runner.temp }}/keystore.jks
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      - name: Publish CoreCLR linux-bionic-arm64 + BepInEx + Preloader into Assets
+        run: |
+          dotnet publish src/AU.Android.Preloader/AU.Android.Preloader.csproj \
+            -c Release \
+            -r linux-bionic-arm64 \
+            --self-contained true \
+            -p:BepInExVersion="${{ github.event.inputs.bepinex_version }}" \
+            -p:InteropVersion="${{ github.event.inputs.interop_version }}" \
+            --source https://nuget.bepinex.dev/v3/index.json \
+            --source https://api.nuget.org/v3/index.json \
+            -o host-app/app/src/main/assets/bepinex_bundle/dotnet
+          dotnet publish src/AU.Android.Shims/AU.Android.Shims.csproj \
+            -c Release \
+            -o host-app/app/src/main/assets/bepinex_bundle/plugins
 
-      - name: Upload FusionCore release APK
-        if: github.ref_type == 'tag'
-        uses: actions/upload-artifact@v6
+      - name: Build & Sign AULoaderHost APK
+        run: |
+          cd host-app
+          gradle assembleRelease
+          cd ..
+          mkdir -p signing out
+          keytool -genkeypair -v -keystore signing/release.keystore \
+            -alias auloader -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass auloader123 -keypass auloader123 \
+            -dname "CN=AULoader, OU=Modding, O=Community, L=Unknown, S=Unknown, C=US"
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -f -p 4 host-app/app/build/outputs/apk/release/app-release-unsigned.apk out/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign --ks signing/release.keystore \
+            --ks-pass pass:auloader123 --ks-key-alias auloader \
+            --out out/AULoaderHost-arm64.apk out/aligned.apk
+
+      - name: Upload AULoaderHost APK
+        uses: actions/upload-artifact@v4
         with:
-          name: fusioncore-release-${{ github.ref_name }}
-          path: fusionApp/build/outputs/apk/release/*.apk
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Publish draft GitHub Release
-        if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          files: fusionApp/build/outputs/apk/release/*.apk
+          name: AULoaderHost-arm64-apk
+          path: out/AULoaderHost-arm64.apk
